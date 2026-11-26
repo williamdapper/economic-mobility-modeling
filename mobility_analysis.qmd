@@ -1,0 +1,2524 @@
+---
+title: "Data Analysis 2"
+subtitle: "DATA 5600" 
+author: "KAI MONSON and WILL DAPPER"
+format:
+  typst:
+    toc: false
+   
+execute:
+  echo: true
+  message: false
+  warning: false
+---
+
+
+
+####
+
+####
+####
+## **---   Data Cleaning and Exploratory Analysis   ---**
+##
+
+**INITIAL DATA OVERVIEW**
+
+This cross-sectional dataset, derived through generational IRS tax records and U.S. Census data, being centered on understanding upward mobility in the U.S. regarding a child from the lower 20% household income bracket's likelihood of rising to the top 20% by age 30, takes a regional approach for independent observations - each row represents a unique 'commuting zone' (CZ), engineered by the U.S. Department of Agriculture, where boundaries crossing traditional county lines are considered self-contained in economic activity and local labor markets encompassing regional school systems
+
+We want to understand the independent impact of a neighborhood's high school graduation rate on a low-income child's future upward mobility likelihood by controlling for influential economic, educational, and social/family infrastructure factors. Identifying statistical significance may lend valuable insight for city planners looking to maximize returns on municipal investments.  
+
+Data source: (A Data Sourcing & Replication) complete 43-column dataset used to train these models is hosted and available for replication via the Kaggle Mobility Data Repository. (Example: https://www.kaggle.com/datasets/jessenfallikbemi/mobility)
+• The Target Variable (Y): Sourced from The Opportunity Atlas (Harvard University / U.S. Census Bureau), tracking adult income percentiles for children from the 25th percentile national family income baseline [Chetty et al., 2014].
+• The Structural Predictors (X): Sourced from the County Health Rankings and Roadmaps Database (University of Wisconsin), compiling county-level metrics for graduation rates, single-parent households, commute times, and geographic classifications
+File is a cleaned slice of the landmark institutional data, bridging our academic benchmarks with The Opportunity Atlas frameworks: Harvard University's Opportunity Atlas project led by economists Raj Chetty, John Friedman, and Nathaniel Hendren in collaboration with the U.S. Census Bureau
+
+
+```{python}
+import os
+import pandas as pd
+import numpy as np
+import seaborn as sns
+import matplotlib.pyplot as plt
+from plotnine import *
+
+import statsmodels.formula.api as smf
+import statsmodels.api as sm
+from statsmodels.stats.anova import anova_lm
+from statsmodels.stats.outliers_influence import variance_inflation_factor as vif
+import scipy.stats as stats
+
+from sklearn.linear_model import LinearRegression, Lasso, ElasticNet
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.model_selection import GridSearchCV
+from mlxtend.feature_selection import ExhaustiveFeatureSelector as EFS
+from mlxtend.feature_selection import SequentialFeatureSelector as SFS
+from skglm import GroupLasso # Group LASSO. If missing: uv pip install skglm
+import pyhere
+
+# set limits for clean, non-wrapping displays
+pd.set_option('display.max_columns', 8)  
+pd.set_option('display.max_rows', 30)     
+pd.set_option('display.width', 1000)     
+```
+
+```{python}
+mobility = pd.read_csv('mobility.csv')
+mobility.head()
+```
+
+```{python}
+continuous_preds = ['Graduation', 'Income', 'Gini', 'Single_mothers', 'Seg_racial',
+                    'Commute', 'Social_capital', 'Test_scores', 'Religious',
+                    'Manufacturing', 'Foreign_born', 'Black', 'Population']
+
+mobility = mobility[['ID', 'Name', 'State', 'Mobility', 'Urban'] + continuous_preds]
+mobility.head()
+```
+
+```{python}
+mobility.info()
+mobility.isnull().sum()
+```
+
+**Do the values look reasonable at first glance? Pay attention to ranges (min/max), missing values, and unexpected values.**
+
+Graduation variable is sighted with a negative value at minimum but is understood as a standardized z-score with mean 0. There are also several variables with null values including graduation containing only 581 of 741 rows. Several variables can be grouped cohesively and may induce multi-colinearity, overwhelming analytical and practical perspective, and inflated R^2 over-fitted model issues: for instance - Education related focus includes Graduation and Test_scores; Social Capital and civic support networks can include Single_mothers, Social_capital, and Religious; Economic & Structural Geography can include Commute, Urban, Gini, and Manufacturing; Demographics include Black, Seg_racial, Foreign_born, and Population.
+
+```{python}
+mobility[mobility.isnull().any(axis=1)]
+```
+
+**If you discover issues (e.g., missing values, inconsistent formatting), explain and show what you did to address them.**
+
+Reducing the dataset to our maximum of 581 at Graduation leaves a plentiful-sized analytical sample, still representing a vast national representation of the original 741 Commuting Zones while preserving geographical integrity
+
+```{python}
+from IPython.display import HTML, display
+
+col_labels = {
+    "Single_mothers": "Single Parent",
+    "Social_capital": "Social Capital",
+    "Foreign_born": "Foreign Born"
+}
+
+# predictor index rename
+summary = mobility.describe().T.rename(index=col_labels)
+
+# formatting rules to the renamed DataFrame
+styled_summary = (
+    summary.style.format("{:.3f}")
+    .format("{:,.0f}", subset=pd.IndexSlice[["ID", "Income", "Population"], :])
+    .format("{:,.0f}", subset=pd.IndexSlice[:, "count"])
+)
+
+# single display 
+display(HTML(styled_summary.to_html()))
+# mobility.describe().T.round(3)
+```
+
+```{python}
+# Values outside the expected range (shares should be between 0 and 1)
+print(mobility[mobility['Religious'] > 1][['Name', 'State', 'Religious']])
+mobility.nlargest(10, 'Mobility')[['Name', 'State', 'Population', 'Mobility']]
+```
+
+**Are there any outliers?**
+
+There are some high-mobility outliers, but with a large robust sample size of 581, distortive impact may be minimized. If our highest value at mobility is an extremity that simulataneously lends a key mathematical insufficieny at educational tracking data, then coefficients and practical model interpretation may be more reliable and less manipulated than imputing a national average for this metric.
+
+```{python}
+# Drop rows missing the response, then keep complete cases on the predictors
+mobility = mobility.dropna(subset=['Mobility'])
+mobility = mobility.dropna().reset_index(drop=True)
+
+# Label the categorical predictor
+mobility['Urban_cat'] = mobility['Urban'].map({0: 'Rural', 1: 'Urban'})
+
+print(mobility.isnull().sum().sum())
+print(mobility.shape)
+```
+
+**Are there any null values remaining, and how many rows are left after cleaning?**
+
+With NaNs removed, there are 572 observations. If we aim at a less-complex model however and choose 4 main predictors, focusing purely on mutable municipal policy levers, acknowledging the potential omitted variable bias limitation from excluding demographics and centering on Education, Social Capital, and Infrastructure through 'Mobility', 'Graduation', 'Urban', 'Single_mothers', and 'Commute', we can preserve 9 more observations for a total of n=581
+
+**Exploratory Visualizations**
+
+```{python}
+sns.regplot(x='Graduation', y='Mobility', data=mobility, lowess=True,
+            scatter_kws={'alpha': 0.5, 's': 20}, line_kws={'color': 'red'})
+plt.title('Mobility vs Graduation (LOWESS)')
+plt.show()
+```
+
+**Is there an overall trend in the scatterplot?**
+
+Mobility may be slightly underestimated at the ends and over estimated in the middle by the model but this may be a reflection of real world graduation rate metric nuances and appears mild enough to retain foundational stability: where graduation rate is low, with lower tracking metrics, wealth/capital may be higher. Working class/industrial regions may be indicated at lowest mobility where grad rates alone insufficently overcome economic constraints, and more affluent areas with strong academic performance may bring the curve back upward
+
+```{python}
+sns.boxplot(x='Urban_cat', y='Mobility', data=mobility, hue='Urban_cat', palette='Set2', legend=False)
+plt.title('Mobility by Urban / Rural')
+plt.xlabel('')
+plt.show()
+
+mobility.groupby('Urban_cat')['Mobility'].describe().round(3)
+```
+
+##
+**How does Mobility differ between urban and rural areas?**
+
+Distribution is shifted higher and right-skewed and the Median line sits notably higher than Urban zones, differentiating visually that geography on average might matter here and this helps justify our need for isolating regional baselines with the Urban dummy control variable.
+
+##
+
+##
+**TRANSFORMATIONS**
+
+```{python}
+sns.histplot(mobility['Mobility'], kde=True)
+plt.title('Distribution of Mobility')
+plt.show()
+
+sns.histplot(mobility['Population'], kde=True)
+plt.title('Distribution of Population')
+plt.show()
+
+mobility[['Mobility'] + continuous_preds].skew().sort_values(ascending=False).round(2)
+```
+
+**Describe any patterns, trends, skewness, or potential concerns for each graph.**
+
+Mobility and Population are highly right-skewed
+
+```{python}
+mobility['log_Mobility'] = np.log(mobility['Mobility'])
+mobility['log_Population'] = np.log(mobility['Population'])
+
+sns.histplot(mobility['log_Mobility'], kde=True)
+plt.title(f"log(Mobility) (skew = {mobility['log_Mobility'].skew():.2f})")
+plt.show()
+
+sns.histplot(mobility['log_Population'], kde=True)
+plt.title(f"log(Population) (skew = {mobility['log_Population'].skew():.2f})")
+plt.show()
+```
+
+**Is a transformation necessary? Explain why, and justify the chosen transformation.**
+
+Log-Transformation here improves graphical appearances and distribution but may complicate actionable conclusions, parsimony, and variable redundancy: using 'population' while retaining the Urban variable may cause multicollinearity issues, may lend itself to inactionable policy with city-boards, and may introduce unnecessary noise to an already isolated primary predictor. Because graduation rate is a z-score with negative values, not only does logging or square-rooting mobility possibly lead to undefined mathematical results, but resolves to a log - linear model at graduation while necessitating a log-log model elsewhere for statistical inference. Mobility unlogged might lend itself to more practical interpretation - a 1-unit increase in X equals a flat percentage point increase in Y
+
+```{python}
+from IPython.display import HTML, display
+
+col_labels2 = {
+    "Single_mothers": "Single Parent",
+    "Social_capital": "Social Capital",
+    "Foreign_born": "Foreign Born",
+    "log_Population": "log Population"
+}
+
+# predictor index rename
+summary = mobility.describe().T.rename(index=col_labels2)
+
+# formatting rules to the renamed DataFrame
+styled_summary = (
+    summary.style.format("{:.3f}")
+    .format("{:,.0f}", subset=pd.IndexSlice[["ID", "Income", "Population"], :])
+    .format("{:,.0f}", subset=pd.IndexSlice[:, "count"])
+)
+
+# single display 
+display(HTML(styled_summary.to_html()))
+# mobility.describe().T.round(3)
+```
+
+##
+
+##
+**CORRELATION & INITIAL HYPOTHESIS**
+
+```{python}
+corr = mobility[['Mobility'] + continuous_preds].corr()
+mask = np.triu(np.ones_like(corr, dtype=bool), k=1)
+
+plt.figure(figsize=(12, 9))
+sns.heatmap(corr, mask=mask, annot=True, fmt='.2f', cmap='RdBu_r', vmin=-1, vmax=1,
+            center=0, square=True, linewidths=0.5, annot_kws={'size': 8})
+plt.title('Correlation Matrix: Mobility and Candidate Predictors')
+plt.show()
+
+corr['Mobility'].drop('Mobility').sort_values(key=abs, ascending=False).round(3)
+```
+
+**Interpret the strength and direction of the relationships and describe what this suggests about your initial modeling expectations.**
+
+Strongest independent associations with our dependent variable occur at 'Single_mothers' and 'Commute' at -.66 and +.62 respectively. With correlations between our continuous predictors not reaching beyond +/-.70, multicolinearity warnings are minor here and unstable coefficient estimations or inflated standard errors should be safely avoided. Note, Single_mothers and Black are highly correlated at .80
+
+We can hypothesize, in general, that holding all other factors fixed, a commuting zone's high school graduation rate on average has no effect on upward mobility probability. The Techademic business model assumes then that there ia a positive effect.
+
+##
+##
+**4 predictors chosen before the variable selection phase, with high school graduation rate as our 'main' predictor**
+
+```{python}
+# isolate main predictors and resonse for reduced df named mobil
+model_vars = ['Mobility', 'Graduation', 'Single_mothers', 'Commute', 'Urban']
+mobil = mobility[model_vars].dropna().copy()
+
+# Rename columns for easy re-use
+rename_dict = {
+    'Mobility': 'mobility',
+    'Graduation': 'grad_rate',
+    'Single_mothers': 'single_parent',
+    'Commute': 'commute',
+    'Urban': 'urban'
+}
+# reset urban var
+mobil = mobil.rename(columns=rename_dict).reset_index(drop=True)
+mobil['urban'] = mobil['urban'].map({1: 'Urban', 0: 'Rural'})
+
+# verify matrix cleanliness
+print(f"Verified Shape: {mobil.shape}")
+mobil.info()
+```
+
+```{python}
+# sight counts of each categorical variable
+mobil['urban'].value_counts()
+```
+
+```{python}
+# run correlation matrix to see strength of relationship between the main variables only; blue is positive, orange/coral color is negative
+corr_matrix = mobil.corr(numeric_only=True)
+mobil.corr(numeric_only=True).style.background_gradient(cmap='RdBu', axis=None, vmin=-1, vmax=1).format(precision=3)
+```
+
+```{python}
+# scatterplot mobility (Y) versus 3 main continuous predictors (X)
+sns.pairplot(mobil, height= 2)
+plt.show()
+```
+
+```{python}
+# set common plot theme reuse, unless specified otherwise
+theme_set(theme_bw() + theme(figure_size=(5, 5)))
+# plot mobility vs main predictor
+(
+    ggplot(mobil, aes(x="grad_rate", y="mobility"))
+    + geom_point(size=1)
+    + labs(x="H.S. Graduation Rate (z-score)", y="Upward Mobility Probability")
+)
+```
+
+```{python}
+# raincloud plot urban variable
+(
+    ggplot(mobil, aes(x = "urban", y = "mobility")) +
+    # cloud: half violin, nudged to the right of center
+    geom_violin(
+        style = "right",
+        position = position_nudge(x = 0.12),
+        alpha = 0.7,
+        width = 0.8
+    ) +
+    # narrow boxplot
+    geom_boxplot(
+        position = position_nudge(x = 0.12),
+        width = 0.08,
+        outlier_shape = ""
+    ) +
+    # rain is the raw data points, jittered to the left of the cloud
+    geom_jitter(width = 0.06, height = 0, alpha = 0.5, size = 1) +
+    labs(x = "Urban vs Rural", y = "Upward Mobility Probability")
+)
+```
+
+```{python}
+# scatter mobility vs grad_rate with urban vs rural categorical color differntiation
+(
+    ggplot(mobil, aes(x = 'grad_rate', y = 'mobility',
+                       color = 'urban'))
+    + geom_point(size = 2)
+    + labs(x = "H.S. Graduation Rate (z-score)", y = "Upward Mobility Probability")
+    + theme(figure_size = (5, 4))
+)
+```
+
+```{python}
+# Reshape into a 'long' format for efficient plotting for all three continuous variables
+# Stack three continuous predictors into a single column
+mobil_long = pd.melt(mobil, id_vars=['mobility', 'urban'],  # Columns to keep raw
+    value_vars=['grad_rate', 'single_parent', 'commute'],  # Columns to stack side-by-side
+    var_name='predictor', value_name='x_value')
+
+# Map display labels to panels
+facet_labels = {'grad_rate': "1. H.S. Graduation Rate (z-score)",
+    'single_parent': "2. Single Parent Households (Fraction)",
+    'commute': "3. Workers' Commutes <15 mins (Fraction)"}
+mobil_long['predictor'] = mobil_long['predictor'].map(facet_labels)
+
+# Render 3-Panel Side-by-Side
+(
+    ggplot(mobil_long, aes(x='x_value', y='mobility', color='urban'))
+    + geom_point(size=1, alpha=0.5)
+    # scales='free_x' is critical since grad_rate is a z-score but the others are fractions
+    + facet_wrap('~predictor', nrow=1, scales='free_x')
+    + labs(x="Predictor Variable Value Scale", y="Upward Mobility Probability",
+        color="Geographic Core")
+    + theme_bw()
+    # Widescreen gives each square plot breathing room
+    + theme(
+        figure_size=(14, 4),
+        strip_text=element_text(fontweight='bold', size=10)
+    )
+)
+```
+
+```{python}
+## extra perspective
+from plotnine import facet_wrap, scale_color_cmap
+
+(
+    ggplot(mobil, aes(x = 'grad_rate', y = 'mobility', color = 'commute', size = 'single_parent'))
+    + geom_point(alpha = 0.6)
+
+    # side-by-side panels and color contrast
+    + facet_wrap('~urban', nrow = 1)
+    + scale_color_cmap(cmap_name = 'viridis')
+
+    # Comprehensive labeling
+    + labs(
+        title = "All 5-Variable Intersectional Map",
+        subtitle = "mobility drivers against distinct geographic factors",
+        x = "H.S. Graduation Rate (z-score)",
+        y = "Upward Mobility Probability",
+        color = "Short Commute Fraction",
+        size = "Single Parent Fraction"
+    )
+    + theme_bw()
+    + theme(figure_size = (12, 5))
+)
+```
+
+##
+
+##
+## **---   Model Fitting and Assumptions Diagnostics   ---**
+##
+
+**INITIAL MODEL FIT**
+
+
+**Fit a multiple linear regression model using chosen response and predictors**
+
+```{python}
+# Fit multiple linear regression model using ordinary least squares
+mod = smf.ols(
+    "mobility ~ grad_rate + single_parent + commute + urban",
+    data = mobil
+)
+# define the model variable
+res = mod.fit()
+
+# output the model results
+print(res.summary())
+```
+
+**Mathematical fitted model**
+
+
+$\widehat{mobility}_i = 0.1153 -0.0160\times \text{grad_rate}_i -0.4289\times \text{single_parent}_i +0.1511\times \text{commute}_i +0.0027\times \text{urban}_i$
+
+where urban = 1 if an Urban Core, and 0 if Rural.
+
+```{python}
+# Save the residuals and fitted values to the datafram
+mobil['residuals'] = res.resid
+mobil['fittedvalues'] = res.fittedvalues
+```
+
+```{python}
+# get average of commute and single_parent for full plot
+mean_single = mobil['single_parent'].mean()
+mean_commute = mobil['commute'].mean()
+
+# grid of 100 graduation scores from min to max
+grad_values = np.linspace(mobil['grad_rate'].min(), mobil['grad_rate'].max(), 100)
+
+# temporary dataframe to predict clean Rural lines (urban = 'Rural')
+rural_frame = pd.DataFrame({'grad_rate': grad_values, 'single_parent': mean_single,
+    'commute': mean_commute, 'urban': 'Rural'})
+rural_preds = res.predict(rural_frame)
+
+# temporary dataframe to predict clean Urban lines (urban = 'Urban')
+urban_frame = pd.DataFrame({'grad_rate': grad_values, 'single_parent': mean_single,
+    'commute': mean_commute, 'urban': 'Urban'
+})
+urban_preds = res.predict(urban_frame)
+
+# combine predictions into a new plotting dataframe
+full_mobil_scatter_ols = pd.DataFrame({
+    'grad_rate': np.concatenate([grad_values, grad_values]), 'clean_fitted': np.concatenate([rural_preds, urban_preds]),
+    'urban': ['Rural'] * 100 + ['Urban'] * 100
+})
+
+# plot it
+(
+    ggplot()
+    + geom_point(data=mobil, mapping=aes(x='grad_rate', y='mobility', color='urban'), size=1, alpha=0.5)
+    + geom_line(data=full_mobil_scatter_ols, mapping=aes(x='grad_rate', y='clean_fitted', color='urban', linetype='urban'), size=1.2)
+    + labs(subtitle = "Negative marginal returns on mobility when \npursuing gradrate gains without addressing \nbaseline transit/family infrastructure constraints", x="H.S. Graduation Rate (z-score)", y="Upward Mobility Probability",)
+
+)
+```
+
+```{python}
+## extra perspective
+from plotnine import facet_wrap, scale_color_cmap
+
+(
+    ggplot(mobil, aes(x = 'grad_rate', y = 'mobility', color = 'commute', size = 'single_parent'))
+    + geom_point(alpha = 0.6)
+
+    + geom_line(
+        data=full_mobil_scatter_ols,
+        mapping=aes(x='grad_rate', y='clean_fitted'),
+        color='black',
+        size=1.2,
+        linetype='dashed'
+    )
+
+    # side-by-side panels and color contrast
+    + facet_wrap('~urban', nrow = 1)
+    + scale_color_cmap(cmap_name = 'viridis')
+
+    # Comprehensive corporate labeling
+    + labs(
+        title = "All 5-Variable Intersectional Map w/Fitted Values line",
+        subtitle = "mobility drivers against distinct geographic factors",
+        x = "H.S. Graduation Rate (z-score)",
+        y = "Upward Mobility Probability",
+        color = "Short Commute Fraction",
+        size = "Single Parent Fraction"
+    )
+    + theme_bw()
+    + theme(figure_size = (12, 5))
+)
+```
+
+##
+
+##
+**MODEL ASSUMPTIONS DIAGNOSTICS**
+
+Check or address the seven assumptions of multiple linear regression (L.I.N.E.A.R + no multicollinearity) using appropriate diagnostics - Include a relevant plot or output, when applicable. Every possible diagnostic is not necessary here
+
+**Diagnostic check #1: X vs Y is linear or non-linear; check if linearity asuumption is met or violated**
+
+Scatterplot matrix, residuals vs fitted, residuals vs predictor, or **partial regression plots**
+
+```{python}
+# partial regression plots
+# layout square boxes
+fig = plt.figure(figsize=(8, 8))
+
+# continuous plots into a square grid
+sm.graphics.plot_partregress_grid(
+    res,
+    exog_idx=['grad_rate', 'single_parent', 'commute'],
+    grid=(2, 2),
+    fig=fig
+)
+
+# tight layout framing
+fig.tight_layout()
+plt.show()
+```
+
+**Assessment** - Single_parent and commute both show clear straight-line trends in the partial regression plots: single_parent slopes down, commute slopes up, and neither curves. Grad_rate is mostly a flat cloud with a slight negative tilt, so its relationship looks weak rather than nonlinear. A few high-mobility points sit above the rest but don’t bend the trend. Linearity looks reasonably met.
+
+##
+##
+**Diagnostic check #2: The residuals are Independent; check if the independence assumption is met or violated**
+
+Geographic Compromise: Commuting Zones within the same states share minimum wage laws, tax and school funding structures, etc. Think about how the data were collected. Durbin-Watson score of 1.163
+
+**Assessment** - The Durbin-Watson score is 1.163, well under the ideal of 2, so the residuals are likely correlated. That makes sense, since commuting zones in the same state share wage laws, school funding and regional economies. The high-mobility zones in ND, SD and MT are a good example of this clustering. Independence is questionable to violated, and a transformation can’t fix it, so we’re treating it as a limitation of the data.
+
+##
+##
+**Diagnostic check #3:** The residuals are Normal; Use a graph or numerical test(s) to determine whether the residuals are or are not normal
+
+Box plot, histogram, **Q-Q plot**, or Shapiro-Wilk
+
+```{python}
+# Diagnostic 3
+# Q-Q Plot (Normal Probability Plot)
+sm.qqplot(mobil['residuals'],
+          line = '45',
+          fit = True)
+plt.title("Normal Q-Q")
+plt.show()
+```
+
+**Assessment** - The Q-Q plot follows the line through the middle, but the upper tail curves sharply away, with some residuals reaching 4 to 7.5. The summary backs this up: skew is 1.96, kurtosis is 13.3 (normal is 3), and the Jarque-Bera p-value is about 0. This mostly comes from the right skew in Mobility, driven by a handful of small rural zones with really high mobility. Normality is violated.
+
+##
+##
+**Diagnostic check #4 - The residuals have equal/constant variance across all values of X; check the appearance of the data spread for non-constant variance**
+
+Residuals vs fitted values plot
+
+```{python}
+# residual vs. fittedvalues
+(
+  ggplot(mobil, aes(x = 'fittedvalues', y = 'residuals'))
+  + geom_point(size = .5)
+  + geom_smooth(method = 'lowess', color = 'red', se = False, size = .5)
+  + geom_hline(yintercept = 0, linetype = 'dashed')
+  + labs(title = "Residuals vs. Fitted", x = "Fitted Values", y = "Residuals")
+  + theme_bw()
+  + theme(figure_size = (4, 4))
+)
+```
+
+**Assessment** - The residuals are tight at low fitted values and spread out as fitted values go past 0.10, making a fan shape. The biggest residuals all sit at the high end. Equal variance is violated, and since the spread grows with the mean, logging Mobility should help.
+
+##
+##
+**Diagnostic check #5 - No Influential points; check whether or not there are outliers that can hinder model stability or 'predictive ability'**
+
+DFFITS, DFBETAS for both Urban and Rural
+
+```{python}
+# DFBETAS
+mobil['obs_number'] = mobil.index
+# get dfbetas
+mobil['dfbetas'] = res.get_influence().dfbetas[:, 1]
+# A common cutoff is 2 / sqrt(n)
+p = len(res.params)
+y_cutoff_dfbetas = 2 / np.sqrt(len(mobil))
+
+
+outliers_dfbetas = mobil[np.abs(mobil['dfbetas']) > y_cutoff_dfbetas]
+# plot it
+(
+    ggplot(mobil, aes(x = 'obs_number', y = 'np.abs(dfbetas)'))
+    + geom_point(size = 0.75)
+    + geom_hline(yintercept = y_cutoff_dfbetas, color = 'red', linetype = 'dashed')
+    + geom_text(aes(label = 'obs_number'), data = outliers_dfbetas, size = 6, nudge_y = .02)
+    + labs(x = "Observation Number", y = "DFBETAS (Absolute Value)")
+    + theme_bw()
+    + theme(figure_size = (4, 4))
+)
+```
+
+```{python}
+# extract the raw DFBETAS matrix from statsmodels
+dfbetas_matrix = res.get_influence().dfbetas
+
+# map the DFBETAS arrays straight into the main dataframe using the model table order
+
+# mobil['dfbeta_urban'] = np.abs(dfbetas_matrix[:, 1])
+mobil['dfbeta_grad'] = np.abs(dfbetas_matrix[:, 1])
+mobil['dfbeta_urban'] = np.abs(dfbetas_matrix[:, 4])
+mobil['obs_number'] = mobil.index
+
+# calculate standard mathematical influence cutoff line
+y_cutoff_dfbetas = 2 / np.sqrt(len(mobil))
+
+# reshape the data into a long format so plotnine can draw them side-by-side
+mobil_dfbetas_long = pd.melt(mobil, id_vars=['obs_number'], value_vars=['dfbeta_grad', 'dfbeta_urban'],
+    var_name='coefficient_type', value_name='abs_dfbetas')
+
+# clean up the panel labels
+panel_labels = {
+    'dfbeta_grad': "Influence on Primary Predictor: grad_rate",
+    'dfbeta_urban': "Influence on Categorical Predictor: urban[T.Urban]"
+}
+mobil_dfbetas_long['coefficient_type'] = mobil_dfbetas_long['coefficient_type'].map(panel_labels)
+
+# Isolate rows that breach the cutoff for text labeling
+outliers = mobil_dfbetas_long[mobil_dfbetas_long['abs_dfbetas'] > y_cutoff_dfbetas]
+
+# Plot it w/2-Panel Side-by-Side DFBETAS w/cutoff
+(
+    ggplot(mobil_dfbetas_long, aes(x='obs_number', y='abs_dfbetas'))
+    + geom_point(size=0.75, color='#2b5c8f', alpha=0.6)
+    + geom_hline(yintercept=y_cutoff_dfbetas, color='red', linetype='dashed')
+    + geom_text(aes(label='obs_number'), data=outliers, size=6, nudge_y=0.015, color='black')
+    + facet_wrap('~coefficient_type', nrow=1)
+    + labs(x="Observation Number (Commuting Zone Row Index)", y="DFBETAS (Absolute Value)",
+        title="DFBETAS Diagnostic Grid")
+    + theme_bw()
+    + theme(
+        figure_size=(14, 4),
+        strip_text=element_text(fontweight='bold', size=10)
+    )
+)
+```
+
+**Assessment** - Several points cross the 2/√n ≈ 0.083 cutoff, but none goes above about 0.28, so no single zone is driving the coefficients. The biggest one, observation 346, is a rural zone with high mobility (0.251 vs. a mean of 0.090) and a short commute share of 0.637. It’s unusual but real, so we kept it. This assumption is reasonably met.
+
+##
+##
+**Diagnostic check #6: No Additional Predictors Required; contemplate whether there are other significant variables X that affect and explain the response Y. Think about causal inference**
+
+Four predictor exploratory model lacks the inclusion of other possible controls to be considered during upcoming variable selection phase.
+
+**Assessment** - The adjusted R² is 0.593, so about 40% of the variation in mobility is still unexplained. Variables we left out, like Gini, Social_capital, Black and Test_scores, were strongly correlated with mobility in our EDA. Some of them could affect both graduation and mobility, which might explain grad_rate’s unexpected negative coefficient. This one is questionable, and we’ll revisit it during variable selection
+
+##
+##
+**Diagnostic check #6: No Multicollinearity: verify no perfect collinearity, aim for model parsimony**
+
+scatterplot matrix, correlation matrix, or **VIF**
+
+```{python}
+# check for severe multicollinearity using Variance Inflation Factors
+# largest VIF > 10 or a mean VIF much greater than 1 is potential issue
+from statsmodels.stats.outliers_influence import variance_inflation_factor
+X_vif = sm.add_constant(mobil[['grad_rate', 'single_parent', 'commute']])
+vifs = pd.DataFrame({'variable': X_vif.columns,
+                     'VIF': [variance_inflation_factor(X_vif.values, i)
+                             for i in range(X_vif.shape[1])]})
+vifs[vifs['variable'] != 'const']
+```
+
+**Assessment** - All the VIFs are close to 1 (grad_rate at 1.03, single_parent at 1.17, commute at 1.15), with a mean of 1.11, way below the cutoff of 10. The predictors aren’t overlapping much, so the coefficient estimates should be stable. This assumption is clearly met.
+
+#
+
+#
+**TRANSFORMATIONS (If Needed) & SHORT DISCUSSION**
+
+**Avoid unnecessary transformations.** Only apply them when there is a clear reason to do so.
+
+The normality and equal variance problems both come from the right skew in Mobility. A log of Mobility is the standard fix for this. It’s allowed because Mobility is always positive, and in our EDA it brought the skew from 1.67 down to –0.09. We only log the response, so grad_rate keeps its negative z-score values with no issues. Coefficients would then be read as roughly a percent change in mobility instead of percentage points. Plan to fit the log(Mobility) model before variable selection so we’re choosing predictors against the response we'll actually use. The other assumptions look fine, so we don't plan to transform any predictors
+
+##
+##
+**Summary**
+
+Which assumptions are reasonably satisfied?
+
+Linearity, no influential points, and no multicollinearity all look good. The trends are straight, no single point dominates, and all the VIFs are around 1.
+
+Which assumptions remain questionable?
+
+Normality and equal variance are violated because of the skew in Mobility. Our next step is to log Mobility before variable selection, and we expect that to help both. Independence is questionable because nearby zones share state policies, and a transformation won’t fix that. Additional predictors is also questionable, since strong variables like Gini and Social_capital aren’t in the model yet. We’ll test those during variable selection.
+
+##
+##
+**Mobility is logged** here to reduce the distribution skew
+
+Assumptions are rechecked and reevaluated for prior violations improvement
+
+```{python}
+# Fit model with log(Y) transform
+mobil['log_mobility'] = np.log(mobil['mobility'])
+
+mod = smf.ols(
+    "log_mobility ~ grad_rate + single_parent + commute + urban",
+    data = mobil
+)
+res_trans = mod.fit()
+print(res_trans.summary())
+# Save the residuals and fitted values to the mobil dataframe
+mobil['residuals_trans'] = res_trans.resid
+mobil['fittedvalues_trans'] = res_trans.fittedvalues
+```
+
+**Mathematical fitted model**
+
+$\widehat{mobility}_i = −1.8607−0.2285\times \text{grad_rate}_i −5.8242\times \text{single_parent}_i +1.3320\times \text{commute}_i +0.0454\times \text{urban}_i$
+
+where urban = 1 if an Urban Core, and 0 if Rural.
+
+##
+##
+**DIAGNOSTICS: RE-CHECK MODEL ASSUMPTIONS**
+All rechecked assumptions appear reasonably met
+
+**Diagnostic check #1: X vs Y is linear or non-linear; check if linearity asuumption is met or violated**
+
+Scatterplot matrix, residuals vs fitted, residuals vs predictor, or **partial regression plots**
+
+```{python}
+# partial regression plots / layout square boxes / tight layout frame
+fig = plt.figure(figsize=(8, 8))
+# continuous plots into a square grid
+sm.graphics.plot_partregress_grid(
+    res_trans,
+    exog_idx=['grad_rate', 'single_parent', 'commute'],
+    grid=(2, 2),
+    fig=fig
+)
+fig.tight_layout()
+plt.show()
+```
+
+##
+##
+**Diagnostic check #3: The residuals are Normal; Use a graph or numerical test(s) to determine whether the residuals are or are not normal**
+
+Box plot, histogram, **Q-Q plot**, or Shapiro-Wilk
+
+```{python}
+# Diagnostic 3
+# Q-Q Plot (Normal Probability Plot)
+sm.qqplot(mobil['residuals_trans'],
+          line = '45',
+          fit = True)
+plt.title("Normal Q-Q")
+plt.show()
+```
+
+##
+##
+**Diagnostic check #4 - The residuals have equal/constant variance across all values of X; check the appearance of the data spread for non-constant variance**
+
+Residuals vs fitted values plot
+
+```{python}
+# residual vs. fittedvalues
+(
+  ggplot(mobil, aes(x = 'fittedvalues_trans', y = 'residuals_trans'))
+  + geom_point(size = .5)
+  + geom_smooth(method = 'lowess', color = 'red', se = False, size = .5)
+  + geom_hline(yintercept = 0, linetype = 'dashed')
+  + labs(title = "Residuals vs. Fitted", x = "Fitted Values", y = "Residuals")
+  + theme_bw()
+  + theme(figure_size = (4, 4))
+)
+```
+
+##
+##
+**Diagnostic check #5 - No Influential points; check whether or not there are outliers that can hinder model stability or 'predictive ability'**
+
+DFFITS, DFBETAS for both Urban and Rural**
+
+```{python}
+# setup df and extract DFBETAS for the chosen variable
+
+mobil['obs_number'] = mobil.index
+mobil['dfbetas'] = res_trans.get_influence().dfbetas[:, 1]
+
+# calculate absolute value as a fresh numeric column for ggplot
+mobil['abs_dfbetas'] = np.abs(mobil['dfbetas'])
+# set the standard thresholds
+p = len(res_trans.params)
+y_cutoff_dfbetas = 2 / np.sqrt(len(mobil))
+
+# filter outliers based on the new numeric column and then plot it
+outliers_dfbetas = mobil[mobil['abs_dfbetas'] > y_cutoff_dfbetas]
+(
+    ggplot(mobil, aes(x = 'obs_number', y = 'abs_dfbetas'))
+    + geom_point(size = 0.75)
+    + geom_hline(yintercept = y_cutoff_dfbetas, color = 'red', linetype = 'dashed')
+    + geom_text(aes(label = 'obs_number'), data = outliers_dfbetas, size = 6, nudge_y = .02)
+    + labs(x = "Observation Number", y = "DFBETAS (Absolute Value)", title="Influence Diagnostic Matrix")
+    + theme_bw()
+    + theme(figure_size = (6, 4))
+)
+```
+
+```{python}
+# drop the old absolute column if it exists to clear out the memory conflict
+if 'abs_dfbetas' in mobil.columns:
+    mobil = mobil.drop(columns=['abs_dfbetas'])
+# extract the raw DFBETAS matrix from statsmodels
+dfbetas_matrix = res_trans.get_influence().dfbetas
+
+# map the DFBETAS arrays straight into main dataframe using the model table order
+
+# mobil['dfbeta_urban'] = np.abs(dfbetas_matrix[:, 1])
+mobil['dfbeta_grad'] = np.abs(dfbetas_matrix[:, 1])
+mobil['dfbeta_urban'] = np.abs(dfbetas_matrix[:, 4])
+mobil['obs_number'] = mobil.index
+
+# calculate the standard mathematical influence cutoff line
+y_cutoff_dfbetas = 2 / np.sqrt(len(mobil))
+
+# reshape the data into a long format so plotnine can draw them side-by-side
+mobil_dfbetas_long = pd.melt(mobil, id_vars=['obs_number'], value_vars=['dfbeta_grad', 'dfbeta_urban'],
+    var_name='coefficient_type', value_name='abs_dfbetas')
+
+# clean up the panel labels
+panel_labels = {
+    'dfbeta_grad': "Influence on Primary Predictor: grad_rate",
+    'dfbeta_urban': "Influence on Categorical Predictor: urban[T.Urban]"
+}
+mobil_dfbetas_long['coefficient_type'] = mobil_dfbetas_long['coefficient_type'].map(panel_labels)
+
+# isolate rows that breach the cutoff for text labeling
+outliers = mobil_dfbetas_long[mobil_dfbetas_long['abs_dfbetas'] > y_cutoff_dfbetas]
+
+# Plot it w/2-Panel Side-by-Side DFBETAS w/cutoff
+(
+    ggplot(mobil_dfbetas_long, aes(x='obs_number', y='abs_dfbetas'))
+    + geom_point(size=0.75, color='#2b5c8f', alpha=0.6)
+    + geom_hline(yintercept=y_cutoff_dfbetas, color='red', linetype='dashed')
+    + geom_text(aes(label='obs_number'), data=outliers, size=6, nudge_y=0.015, color='black')
+    + facet_wrap('~coefficient_type', nrow=1)
+    + labs(x="Observation Number (Commuting Zone Row Index)", y="DFBETAS (Absolute Value)",
+        title="DFBETAS Diagnostic Grid")
+    + theme_bw()
+    + theme(
+        figure_size=(14, 4),
+        strip_text=element_text(fontweight='bold', size=10)
+    )
+)
+```
+
+```{python}
+# get average of commute and single_parent for full plot
+mean_single = mobil['single_parent'].mean()
+mean_commute = mobil['commute'].mean()
+
+# grid of 100 graduation scores from min to max
+grad_values = np.linspace(mobil['grad_rate'].min(), mobil['grad_rate'].max(), 100)
+
+# temporary dataframe for Rural
+rural_frame = pd.DataFrame({
+    'grad_rate': grad_values,
+    'single_parent': mean_single,
+    'commute': mean_commute,
+    'urban': 'Rural'
+})
+rural_trans_preds = res_trans.predict(rural_frame)
+
+# temporary dataframe for Urban
+urban_frame = pd.DataFrame({
+    'grad_rate': grad_values,
+    'single_parent': mean_single,
+    'commute': mean_commute,
+    'urban': 'Urban'
+})
+urban_trans_preds = res_trans.predict(urban_frame)
+
+# combine predictions into a new plotting dataframe
+full_mobil_trans_scatter_ols = pd.DataFrame({
+    'grad_rate': np.concatenate([grad_values, grad_values]),
+    'clean_fitted': np.concatenate([rural_trans_preds, urban_trans_preds]),
+    'urban': ['Rural'] * 100 + ['Urban'] * 100
+})
+
+# render the final, Log-Mobility ggplot
+(
+    ggplot()
+    + geom_point(data=mobil, mapping=aes(x='grad_rate', y='log_mobility', color='urban'), size=1, alpha=0.5)
+    + geom_line(data=full_mobil_trans_scatter_ols, mapping=aes(x='grad_rate', y='clean_fitted', color='urban', linetype='urban'), size=1.2)
+    + labs(
+        x="H.S. Graduation Rate (z-score)",
+        y="Log of Upward Mobility Index",
+        title="Log Model: Fitted Regression lines by Geography",
+        subtitle="Log-lin returns on mobility tracking graduation gains \nwhile holding infrastructure constant"
+    )
+    + theme_bw()
+)
+```
+
+```{python}
+from plotnine import facet_wrap, scale_color_cmap
+
+(
+    ggplot(mobil, aes(x = 'grad_rate', y = 'log_mobility', color = 'commute', size = 'single_parent'))
+    + geom_point(alpha = 0.6)
+
+    + geom_line(
+        data=full_mobil_trans_scatter_ols,
+        mapping=aes(x='grad_rate', y='clean_fitted'),
+        color='black',
+        size=1.2,
+        linetype='dashed'
+    )
+
+    # side-by-side panels and color contrast
+    + facet_wrap('~urban', nrow = 1)
+    + scale_color_cmap(cmap_name = 'viridis')
+
+    # Comprehensive corporate labeling
+    + labs(
+        title = "All 5-Variable Intersectional Map w/Fitted Values line",
+        subtitle = "mobility (logged) drivers against distinct geographic factors",
+        x = "H.S. Graduation Rate (z-score)",
+        y = "Upward Mobility(logged) Probability",
+        color = "Short Commute Fraction",
+        size = "Single Parent Fraction"
+    )
+    + theme_bw()
+    + theme(figure_size = (12, 5))
+)
+```
+
+##
+
+##
+## **---   Variable Selection & Penalized Regression Phase   ---**
+##
+
+**VARIABLE SELECTION**
+
+
+**Variable Selection Outline/Preparation** - Apply the variable selection and penalized regression shrinkage methods. Throughout this section, be sure to:
+
+Clearly describe what methods used, explain the chosen methods, and interpret results in context
+
+```{python}
+# observe vif's across dataframe
+continuous_preds = ['Graduation', 'Income', 'Gini', 'Single_mothers', 'Seg_racial',
+                    'Commute', 'Social_capital', 'Test_scores', 'Religious',
+                    'Manufacturing', 'Foreign_born', 'Black', 'Population']
+
+# Slice the dataframe with the predictors and drop rows with missing values (NaNs)
+mobility_vif = mobility[continuous_preds].dropna().reset_index(drop=True)
+mobility_vif.info()
+```
+
+```{python}
+# from statsmodels.stats.outliers_influence import variance_inflation_factor as vif
+X_vif = sm.add_constant(mobility_vif[['Graduation', 'Income', 'Gini', 'Single_mothers', 'Seg_racial',
+                    'Commute', 'Social_capital', 'Test_scores', 'Religious',
+                    'Manufacturing', 'Foreign_born', 'Black', 'Population']])
+# set up the vif dataframe
+vifs = pd.DataFrame({'variable': X_vif.columns,
+                     'VIF': [vif(X_vif.values, i)
+                             for i in range(X_vif.shape[1])]})
+# table values
+vifs[vifs['variable'] != 'const']
+```
+
+**Create new dataframe for selection process**
+
+```{python}
+# isolate the target variable and the 15 candidate predictors using original names
+raw_features = [
+    'Urban', 'Graduation', 'Income', 'Gini', 'Single_mothers',
+    'Seg_racial', 'Commute', 'Social_capital', 'Test_scores',
+    'Religious', 'Manufacturing', 'Foreign_born', 'Black', 'Population'
+]
+
+# create clean, isolated dataframe for this milestone
+df_selection = mobility[['Mobility'] + raw_features].copy()
+
+# apply the necessary non-linear functional transformations
+df_selection['log_mobility'] = np.log(df_selection['Mobility'])
+df_selection['log_population'] = np.log(df_selection['Population'])
+df_selection['log_income'] = np.log(df_selection['Income'])
+
+# convert categorical variable into a clean 0/1 numeric dummy variable
+# (If 'Urban' is stored as strings 'Urban'/'Rural')
+# df_selection['urban_dummy'] = (df_selection['Urban'] == 'Urban').astype(int)
+# (If 'Urban' is already stored as 1 and 0, then:
+df_selection['urban_dummy'] = df_selection['Urban']
+
+# drop the original raw/text columns that have been transformed or replaced
+df_selection = df_selection.drop(columns=['Mobility', 'Population', 'Income', 'Urban'])
+
+# execute targeted subset clean-up to drop missing values across these specific rows
+df_selection = df_selection.dropna()
+
+# print out final structural dimensions
+print(f"Cleaned matrix shape for variable selection: {df_selection.shape}")
+```
+
+```{python}
+df_selection.info()
+```
+
+**Helper functions - Best subsets and Sequential Feature Selection**
+
+Pre-set elaborated coding blocks here are like automated functions which aid in more readily obtaining standard errors calculations and plot charts within the selection process for each and any instance utilizing them
+
+```{python}
+def best_by_k(selector):
+    # """
+    # Summarize an mlxtend selector (EFS or SFS) after it has been fit.
+
+    # Returns a table with ONE row per model size (k = number of columns used):
+    # the best-scoring set of variables of that size, its average CV score
+    # (negative PMSE, so closer to zero is better), and that score's standard error.
+    # """
+    # get_metric_dict() stores every model the selector tried; one row per model
+    results = pd.DataFrame.from_dict(selector.get_metric_dict(), orient = "index")
+    results["k"] = results["feature_names"].apply(len)          # number of variables
+    results["avg_score"] = results["avg_score"].astype(float)
+    results["std_err"] = results["std_err"].astype(float)
+    # sort best-first, then keep the first (best) row within each size k
+    best = (results.sort_values("avg_score", ascending = False)
+                   .groupby("k")
+                   .head(1)
+                   .sort_values("k"))
+    return best[["k", "feature_names", "avg_score", "std_err"]].reset_index(drop = True)
+
+
+def plot_selection(selector):
+    # """
+    # Plot the best CV score at each model size (with +/- 1 SE band) for an
+    # mlxtend selector. The dashed line marks the 1-SE rule choice: the
+    # SMALLEST model whose score is within 1 SE of the best score.
+    # """
+    best = best_by_k(selector)
+    top = best.loc[best["avg_score"].idxmax()]                   # best model overall
+    k_1se = best.loc[best["avg_score"] >= top["avg_score"] - top["std_err"], "k"].min()
+    return (
+        ggplot(best, aes(x = 'k', y = 'avg_score'))
+        + geom_ribbon(aes(ymin = 'avg_score - std_err', ymax = 'avg_score + std_err'),
+                      alpha = 0.2, fill = "blue")
+        + geom_line(color = "blue")
+        + geom_point(color = "blue")
+        + geom_vline(xintercept = k_1se, linetype = 'dashed')
+        + scale_x_continuous(breaks = list(best["k"]))
+        + labs(x = "Number of Variables", y = "Negative PMSE ± SE")
+        + theme_bw()
+        + theme(figure_size = (7, 4))
+    )
+```
+
+**Helper functions - Automated machine learning**
+
+```{python}
+def one_se_rule(cv_results):
+    # """
+    # The 1-SE rule, written so GridSearchCV can use it directly:
+    #     GridSearchCV(..., refit = one_se_rule)
+
+    # GridSearchCV hands this function its `cv_results_` (one row per tuning
+    # value it tried). We:
+    #   1. find the tuning value with the lowest mean CV MSE,
+    #   2. compute the threshold = that lowest MSE + its standard error, and
+    #   3. return the row with the LARGEST alpha (lambda) still under the
+    #      threshold -- the most penalized (simplest) model that predicts
+    #      about as well as the best one.
+    # GridSearchCV then refits that model on all the data for us.
+    # """
+
+    res = pd.DataFrame(cv_results)
+    mse = -res["mean_test_score"]                                # scores are negative MSE
+    n_folds = res.filter(regex = r"^split\d+_test_score$").shape[1]
+    # sklearn reports the population SD of the fold scores; convert it to the
+    # sample SD (ddof = 1) and then to a standard error of the mean
+    se = res["std_test_score"] * np.sqrt(n_folds / (n_folds - 1)) / np.sqrt(n_folds)
+    best = mse.idxmin()
+    within_1se = mse <= mse[best] + se[best]
+    # the column holding alpha is named "param_<step>__alpha"
+    alpha_col = [c for c in res.columns if c.startswith("param_") and c.endswith("__alpha")][0]
+    return res.loc[within_1se, alpha_col].astype(float).idxmax()
+
+
+def plot_cv(grid):
+    # """
+    # Plot mean CV MSE against alpha (lambda, log scale) for a fitted GridSearchCV.
+    # The dotted line is the 1-SE threshold; points mark the minimum-MSE model
+    # and the 1-SE rule model. If the grid also tuned l1_ratio (Elastic Net),
+    # there is one line per l1_ratio value.
+    # """
+    res = pd.DataFrame(grid.cv_results_)
+    n_folds = res.filter(regex = r"^split\d+_test_score$").shape[1]
+    alpha_col = [c for c in res.columns if c.endswith("__alpha")][0]
+    l1_col = [c for c in res.columns if c.endswith("__l1_ratio")]
+    plot_df = pd.DataFrame({
+        "alpha": res[alpha_col].astype(float),
+        "mse": -res["mean_test_score"],
+        "se": res["std_test_score"] * np.sqrt(n_folds / (n_folds - 1)) / np.sqrt(n_folds),
+        "l1_ratio": res[l1_col[0]].astype(float) if l1_col else 1.0})
+    best = plot_df["mse"].idxmin()
+    chosen = plot_df.loc[[best, grid.best_index_]].assign(rule = ["Minimum rule", "1-SE rule"])
+
+    p = ggplot(plot_df, aes(x = 'alpha', y = 'mse'))
+    if l1_col:   # Elastic Net: one line per l1_ratio
+        p = p + geom_line(aes(group = 'l1_ratio', color = 'l1_ratio'))
+    else:        # LASSO / Group LASSO: one line with a +/- 1 SE band
+        p = p + geom_ribbon(aes(ymin = 'mse - se', ymax = 'mse + se'), alpha = 0.1) + geom_line()
+    return (
+        p
+        + geom_hline(yintercept = plot_df.loc[best, "mse"] + plot_df.loc[best, "se"],
+                     linetype = 'dotted')
+        + geom_point(chosen, aes(shape = 'rule'), color = "red", size = 3)
+        + scale_x_log10()
+        + labs(x = "lambda (alpha), log scale", y = "Mean CV MSE", shape = "", color = "l1_ratio")
+        + theme_bw()
+        + theme(figure_size = (7, 4))
+    )
+
+```
+
+**Keep Factor Levels Together** - treat a categorical predictor as one variable, not a collection of unrelated dummy columns
+
+```{python}
+# reference the groups, urban_dummy is a single column; mlxtend will treat it as a single predictor
+X = df_selection[[
+    'Graduation', 'Single_mothers', 'Commute', 'urban_dummy',
+    'log_population', 'log_income', 'Gini', 'Seg_racial',
+    'Social_capital', 'Test_scores', 'Religious', 'Manufacturing',
+    'Foreign_born', 'Black'
+]]
+
+y = df_selection['log_mobility']
+
+# every column is now its own single entity, map feature groups
+# list containing each column's numeric index position:
+feature_groups = [[i] for i in range(len(X.columns))]
+```
+
+**SUBSETS OF PREDICTORS** ~ 
+Remove some variables, choose a subset of predictors
+
+Mathematically predictive but also interpretable.
+
+How will our recommendations behave when applied to a brand-new city?
+
+**"best_subsets"** has been commented out being uncertain if you want to run it or not on your end; it took about 4 minutes to run if you do run it, just to let you know...and also, I believe the output and all plotting, values, table orders, etc are a match to the sequential replacement output regardless.
+
+**Best Subsets** - Exhaustive best model-per-k search (calculates 2^14 = 16,384 total combinations to find the highest-scoring lineups). Utilizes Cross-Validation and PMSE metric and helps answer: would this model behave similarly on a new sample from the same population?
+
+```{python}
+# # fit the selector
+# best_subsets = EFS(LinearRegression(),
+#                    min_features = 1,
+#                    max_features = len(feature_groups),
+#                    # average the squared prediction errors — the PMSE (prediction mean squared error)
+#                    scoring = 'neg_mean_squared_error',
+#                    print_progress = False,
+#                    feature_groups = feature_groups,
+#                    cv = 5).fit(X, y)
+# # plot the best score at each model size
+# plot_selection(best_subsets)
+```
+
+```{python}
+# # print the best variables at each size
+# pd.set_option("display.max_colwidth", None)
+# best_by_k(best_subsets)
+# # or best_by_k(seqrep).query("k >= 3 and k <= 9") etc
+```
+
+**Sequential floating replacement** - Step-wise method may help confirm best_subsets results (although may also never be found, even though best subsets (checking everything) would find it..). Forward selection with floating = True lets a variable be dropped again after it has been added
+
+```{python}
+# fit the selector
+seqrep = SFS(LinearRegression(),
+             k_features = (1, len(feature_groups)),
+             forward = True,
+             floating = True,
+             scoring = 'neg_mean_squared_error',
+             feature_groups = feature_groups,
+             cv = 5).fit(X, y)
+# plot the best score at each model size
+plot_selection(seqrep)
+```
+
+```{python}
+# print the best variables at each size
+pd.set_option("display.max_colwidth", None)
+best_by_k(seqrep).query("k >= 3 and k <= 11")
+```
+
+##
+##
+**INITIAL SUMMARY & REFLECTION**
+
+**Conclude with a short discussion** addressing the following: Which predictors did each method suggest keeping or dropping? Did the methods largely agree, or did they differ in meaningful ways? Which set of predictors do you plan to move forward with, and why? Did you override any method’s recommendation for reasons such as: Project requirements, Interpretability, Practical or domain considerations?
+
+After a log-transformation on mobility, a new dataframe for the variable selection process was created to re-allow all community contraints to the process. 'Urban' was situated as a feature-group column 'urban_dummy'. Other skewed macro-scale predictors (like 'Population') were logged, while 'Graduation' (a z-score) and decimaled ratio/indices predictors were left raw.
+
+Best-subsets method was deployed to evaluate all possible models and Step-wise/Sequential replacement method is deployed as well and considered here as a confirmatory secondary approach. Raw fitting concluded with a 'best' 8 variable model consisting of "Graduation, Single_mothers, Gini, Seg_racial, Social_capital, Religious, Manufacturing, Foreign_born", but, the 1-Standard-Error rule optimized for model parsimony using 5-fold Cross-Validated Predicted Mean Squared Error (PMSE) isolates a definitive 4-variable structural anchor: Single_mothers, Commute, Manufacturing, and Religious. Sequential replacement concluded with the same result.
+
+Before penalized regression methods outcomes and assessments, we might conclude that earlier reduced-model assessments regarding negative marginal returns on mobility when pursuing 'grad_rate' gains without addressing baseline transit/family infrastructure constraints might be reconfirmed here as 'Graduation's barely significant predictive power is only present in a more complex 8 variable model, dispensed with in more parsimonious model variations. Where 'Commute' may reflect systemic segregation relevance, 'Gini' and 'Seg_racial' may capture within them the inherent transit-related root causes. The 4 chosen predictors might encompass the structural social/family/labor elements necessary in understanding upward mobility without unnecessary model complexity and potential overfitting. As The 1-Standard-Error Rule indicates the simplest model with predictive power equal to the 8-variable model, multicollinearity and background noise might be kept to a minimum and interpretation optimized if utilizing a shorter model and leveraging on the importance of deep community social fabric and physical infrastructure versus the negligible redundancy of high school graduation rates. While education outputs like test scores and graduation rates are a necessary baseline and essential to the dataset's ability to understand a child's mobility, they lose independent statistical significance when these main macro-level structural anchors are held constant: physical transit, family stability, low-barrier working-class labor opportunities, and community-zone localized support and civic engagement.
+
+##
+##
+**SHRINKAGE METHODS**
+
+
+**Apply a shrinkage method** — ridge, lasso, elastic net
+Next phase: choose model, recheck the multiple linear regression assumptions
+
+**LASSO Method**
+
+**What we did:** We fit a LASSO regression with all 14 candidate predictors on the same 572 commuting zones and the same log(Mobility) response used in the stepwise section, so the two methods can be compared directly. LASSO fits a regular least-squares model but adds a penalty, λ × (sum of the absolute coefficients). As λ grows, every coefficient gets pulled toward zero, and the weakest ones hit exactly zero and drop out of the model. So LASSO does variable selection and shrinkage in one step.
+
+**Why LASSO:** Our candidates come in overlapping groups (family structure, inequality/segregation, education, local economy), and some of them are correlated with each other (the VIF table above). Stepwise either keeps or drops a variable, so it can be unstable when predictors overlap. LASSO shrinks gradually instead, so it gives a second, more continuous look at which variables matter.
+Ridge regression would shrink the coefficients but never set any of them to zero, so it can't answer "which predictors should we keep?" That's why we used LASSO and not ridge.
+We didn't need a group LASSO because our only categorical predictor (Urban) is a single 0/1 dummy, so there are no factor levels that need to stay together.
+Setup choices:
+
+**Standardizing:** the penalty treats every coefficient the same way, so the predictors have to be on the same scale. Otherwise Population-type variables and 0–1 fractions would be penalized unevenly. StandardScaler sits inside the pipeline so each CV fold is scaled using only its own training data.
+Choosing λ: 5-fold cross-validation over 100 λ values from 0.0001 to 1. The folds are shuffled with a fixed seed (5600) so the results are reproducible.
+Which λ: we report both the λ with the lowest CV error and the 1-SE rule λ (the largest penalty whose CV error is within one standard error of the minimum). We focus on the 1-SE model because it is the simplest model that predicts about as well as the best one. That is the same rule Person A used for stepwise, so the comparison is fair.
+
+```{python}
+# LASSO with 5-fold CV over a grid of penalty values (lambda = "alpha" in
+# sklearn)
+# - same 572 commuting zones, same 14 candidates (X) and log(Mobility)
+# response (y) as the stepwise section
+# - StandardScaler goes INSIDE the pipeline so each CV fold is scaled using
+# only its own training rows
+# - shuffled folds with a fixed seed so the results are reproducible
+from sklearn.model_selection import KFold
+
+# lambda grid: 0.0001 to 1
+alphas = np.logspace(-4, 0, 100)
+cv_folds = KFold(n_splits=5, shuffle=True, random_state=5600)
+
+lasso_grid = GridSearchCV(
+    make_pipeline(StandardScaler(), Lasso(max_iter=50000)),
+    param_grid={"lasso__alpha": alphas},
+    cv=cv_folds,
+    scoring="neg_mean_squared_error",
+    # refit the 1-SE rule model on all the data
+    refit=one_se_rule,
+).fit(X, y)
+
+cv_res = pd.DataFrame(lasso_grid.cv_results_)
+# lambda with lowest CV MSE
+alpha_min = alphas[cv_res["mean_test_score"].idxmax()]
+# largest lambda within 1 SE of that minimum
+alpha_1se = lasso_grid.best_params_["lasso__alpha"]
+mse_min = -cv_res["mean_test_score"].max()
+mse_1se = -cv_res.loc[lasso_grid.best_index_, "mean_test_score"]
+print(f"lambda (minimum CV MSE): {alpha_min:.4f}   CV MSE = {mse_min:.4f}")
+print(f"lambda (1-SE rule):      {alpha_1se:.4f}   CV MSE = {mse_1se:.4f}")
+plot_cv(lasso_grid)
+```
+
+**Interpretation – CV curve:** The CV error is flat from λ ≈ 0.0001 up to about λ ≈ 0.01, which means a light penalty doesn't hurt prediction at all. Past λ ≈ 0.03 the error climbs fast, because the penalty starts removing variables that actually matter. At the far right every coefficient is zero (an intercept-only model) and the error levels off near the variance of log(Mobility).
+
+**Minimum-CV λ = 0.0024** (CV MSE ≈ 0.044). This model keeps 13 of 14 predictors, so the penalty barely does anything there.
+
+**1-SE λ = 0.0266** (CV MSE ≈ 0.048, right on the dotted 1-SE line). This model is about ten times more penalized and much simpler, and it's still statistically about as accurate as the best one. It's the model we take forward from LASSO.
+
+```{python}
+# LASSO coefficient path: how each standardized coefficient shrinks toward 0
+# as lambda grows
+from sklearn.linear_model import lasso_path
+
+X_std = StandardScaler().fit_transform(X)
+path_alphas, path_coefs, _ = lasso_path(
+    X_std, y - y.mean(), alphas=alphas[::-1], max_iter=50000
+)
+
+path_df = pd.DataFrame(path_coefs.T, columns=X.columns).assign(
+    alpha=path_alphas
+)
+path_long = path_df.melt(
+    id_vars="alpha", var_name="predictor", value_name="coef"
+)
+
+# label each line at the smallest lambda (right before the path starts)
+label_df = path_long[path_long["alpha"] == path_long["alpha"].min()]
+
+(
+    ggplot(path_long, aes(x="alpha", y="coef", color="predictor"))
+    + geom_line(size=0.8)
+    + geom_vline(xintercept=alpha_min, linetype="dotted")
+    + geom_vline(xintercept=alpha_1se, linetype="dashed")
+    + geom_hline(yintercept=0, color="grey")
+    + scale_x_log10()
+    + labs(
+        x="lambda (alpha), log scale",
+        y="Standardized coefficient",
+        title="LASSO coefficient paths",
+        subtitle="dotted = minimum-CV lambda, dashed = 1-SE lambda",
+        color="",
+    )
+    + theme_bw()
+    + theme(figure_size=(9, 5))
+)
+```
+
+```{python}
+# order in which predictors enter the model as lambda decreases (first = most
+# important to LASSO)
+entry = {}
+for col in X.columns:
+    nonzero = path_df.loc[path_df[col] != 0, "alpha"]
+    entry[col] = nonzero.max() if len(nonzero) else 0
+pd.Series(entry, name="lambda where predictor enters").sort_values(
+    ascending=False
+).round(4)
+```
+
+**Interpretation – coefficient paths:** Reading the plot from right to left (heavy penalty → light penalty) shows the order in which LASSO lets variables in, which works as a rough ranking of importance:
+
+**Single_mothers** enters first and has the largest coefficient everywhere on the path. Family structure is the strongest single signal for upward mobility in this data.
+**Commute** and **Black** come in next, then **Manufacturing**, **Religious**, and **Social_capital**.
+
+**Seg_racial**, **Gini**, and **Foreign_born** come in just before the 1-SE line (dashed).
+
+**Graduation**, **Urban**, **Test_scores**, **log_population**, and **log_income** only come in to the left of the 1-SE line, at very small λ, and their coefficients stay close to zero even then. LASSO is saying they add very little once the other variables are in the model.
+A couple of lines bend as λ changes (Commute rises and then falls, Single_mothers gets more negative before the others enter). This happens with correlated predictors: when a related variable is out of the model, the remaining variable picks up some of its effect. When the related variable enters, the two split that effect.
+
+```{python}
+# standardized coefficients at both lambda choices, side by side
+lasso_min = make_pipeline(
+    StandardScaler(), Lasso(alpha=alpha_min, max_iter=50000)
+).fit(X, y)
+lasso_1se = lasso_grid.best_estimator_
+
+lasso_coefs = pd.DataFrame(
+    {
+        "coef_min_lambda": lasso_min[-1].coef_,
+        "coef_1se_lambda": lasso_1se[-1].coef_,
+    },
+    index=X.columns,
+)
+lasso_coefs["kept_1se"] = np.where(
+    lasso_coefs["coef_1se_lambda"] != 0, "KEEP", "drop"
+)
+lasso_coefs.sort_values("coef_1se_lambda", key=abs, ascending=False).round(4)
+```
+
+**Interpretation – which predictors LASSO keeps (1-SE model):**
+
+**Keep (9)** Single_mothers, Manufacturing, Commute, Religious, Social_capital, Black, Foreign_born, Seg_racial, Gini	**Drop (5)**  Graduation, urban_dummy, Test_scores, log_population, log_income.
+
+The coefficients are on a standardized scale with a logged response, so each one is roughly the % change in mobility for a one-standard-deviation increase in that predictor (holding the others fixed). They're shrunk toward zero on purpose, so they understate the true effects. The direction and the ranking are what matter here:
+
+**Single_mothers (−0.22):** a 1 SD higher share of single-mother households goes with about 20% lower upward mobility. That's by far the largest effect.
+**Manufacturing (−0.09):** areas more dependent on manufacturing jobs have about 8% lower mobility per SD.
+**Commute (+0.07), Religious (+0.04), Social_capital (+0.03):** shorter commutes and stronger community and civic ties go with higher mobility.
+**Black, Seg_racial, Gini (all negative)** and **Foreign_born (positive)** stay in with small coefficients. They capture segregation and inequality that the family and labor variables don't fully explain.
+**What this means for our research question:** our main predictor, **Graduation, is dropped**. Its coefficient is small and negative even at the minimum-CV λ (−0.015), and it hits zero well before the 1-SE λ. This matches what we saw in DA2.3 (a small negative grad_rate coefficient): once family structure, local labor markets, and community ties are accounted for, a commuting zone's high-school graduation rate adds almost no predictive information about a low-income child's chances of reaching the top 20%. **Urban is dropped too**, which suggests that the urban/rural gap we saw in the EDA boxplot is mostly explained by the other variables (rural zones have shorter commutes, fewer single-parent households, and so on).
+
+```{python}
+# Stability check: does the 1-SE LASSO pick the same predictors if the CV
+# folds are shuffled differently?
+# Re-run the whole CV + 1-SE selection 50 times with different fold
+# assignments
+# n_reps = 50
+# keep_counts = pd.Series(0, index=X.columns)
+# for seed in range(n_reps):
+#     g = GridSearchCV(
+#         make_pipeline(StandardScaler(), Lasso(max_iter=50000)),
+#         param_grid={"lasso__alpha": alphas},
+#         cv=KFold(n_splits=5, shuffle=True, random_state=seed),
+#         scoring="neg_mean_squared_error",
+#         refit=one_se_rule,
+#     ).fit(X, y)
+#     keep_counts += g.best_estimator_[-1].coef_ != 0
+
+# (keep_counts / n_reps).sort_values(ascending=False).rename(
+#     "share of 50 CV runs kept"
+# ).to_frame()
+```
+
+**Interpretation – stability:** The 1-SE selection doesn't depend on how the folds happen to be split. Across 50 different fold shuffles, the same 9 predictors were kept **every time (100%)**, and Urban, Test_scores, log_population, and log_income were dropped every time. Graduation was the only borderline case. It made it into the model in just 8% of runs, so dropping it is a consistent result and not a fluke of one CV split.
+
+```{python}
+# Head-to-head: compare candidate predictor sets on the SAME repeated CV
+# splits (5 folds x 20 repeats)
+# using plain OLS, so the comparison is about which variables are in, not
+# about shrinkage
+from sklearn.model_selection import RepeatedKFold, cross_val_score
+
+lasso_vars = list(lasso_coefs.index[lasso_coefs["kept_1se"] == "KEEP"])
+stepwise_1se = ["Single_mothers", "Commute", "Religious", "Manufacturing"]
+stepwise_best = [
+    "Graduation",
+    "Single_mothers",
+    "Gini",
+    "Seg_racial",
+    "Social_capital",
+    "Religious",
+    "Manufacturing",
+    "Foreign_born",
+]
+
+candidate_sets = {
+    "DA2.3 starting model": [
+        "Graduation",
+        "Single_mothers",
+        "Commute",
+        "urban_dummy",
+    ],
+    "Stepwise 1-SE (Person A)": stepwise_1se,
+    "Stepwise min-PMSE (Person A)": stepwise_best,
+    "LASSO 1-SE (Person B)": lasso_vars,
+    "LASSO 1-SE + Graduation + Urban": lasso_vars
+    + ["Graduation", "urban_dummy"],
+    "All 14 candidates": list(X.columns),
+}
+
+rkf = RepeatedKFold(n_splits=5, n_repeats=20, random_state=5600)
+rows = []
+for name, cols in candidate_sets.items():
+    pmse = -cross_val_score(
+        LinearRegression(),
+        X[cols],
+        y,
+        cv=rkf,
+        scoring="neg_mean_squared_error",
+    )
+    fit = smf.ols(
+        "log_mobility ~ " + " + ".join(cols), data=df_selection
+    ).fit()
+    rows.append(
+        {
+            "model": name,
+            "k": len(cols),
+            "CV PMSE": pmse.mean(),
+            "CV SE": pmse.std(ddof=1) / np.sqrt(len(pmse)),
+            "adj R2": fit.rsquared_adj,
+        }
+    )
+pd.DataFrame(rows).round(4)
+```
+
+```{python}
+# Which method kept which predictor?
+agree = pd.DataFrame(
+    {
+        "Stepwise 1-SE (4)": [v in stepwise_1se for v in X.columns],
+        "Stepwise min (8)": [v in stepwise_best for v in X.columns],
+        "LASSO 1-SE (9)": [v in lasso_vars for v in X.columns],
+    },
+    index=X.columns,
+).replace({True: "keep", False: "-"})
+agree
+```
+
+**Interpretation – LASSO vs. stepwise:**
+
+Where they agree: Both methods keep **Single_mothers, Manufacturing, and Religious** in every version, and both drop **Test_scores, log_population, log_income, and Urban**. Both also treat **Graduation** as weak: stepwise only adds it in its largest (8-variable) model, and LASSO drops it at the 1-SE λ.
+
+Where they differ:
+
+**Model size.** Stepwise's 1-SE rule picks a lean 4-variable model (Single_mothers, Commute, Religious, Manufacturing). LASSO's 1-SE rule keeps 9. The 4 stepwise variables are a subset of the LASSO 9, so the methods aren't contradicting each other. LASSO just also keeps the inequality/segregation group (Gini, Seg_racial, Black), Social_capital, and Foreign_born.
+**Prediction cost**. On the same repeated CV splits (5 folds × 20 repeats), the LASSO 9-variable set has the lowest prediction error of any candidate (PMSE 0.0431, a little better than even all 14 predictors). The stepwise 4-variable set is noticeably worse (0.0469, about 9% higher, with an SE of only ~0.0008). So the stepwise 1-SE pick buys simplicity at a real cost in accuracy, and the extra LASSO variables are pulling their weight.
+**Commute vs. Gini/Seg_racial**. Stepwise's 8-variable model swaps Commute out for Gini and Seg_racial, while LASSO keeps all three. Stepwise has to make all-or-nothing choices between overlapping variables, but LASSO can keep each of them with a partly shrunk coefficient.
+**Black** is the one variable LASSO keeps that neither stepwise model uses. It's correlated with Single_mothers, so stepwise treats it as redundant.
+Our original model (Graduation, Single_mothers, Commute, Urban) is clearly the weakest set (PMSE 0.0593). That confirms the diagnostic #6 concern that we were leaving out important predictors.
+
+```{python}
+# Post-LASSO OLS refit: LASSO 1-SE predictors + the two we add back for
+# project / research reasons
+final_vars = lasso_vars + ["Graduation", "urban_dummy"]
+res_lasso_final = smf.ols(
+    "log_mobility ~ " + " + ".join(final_vars), data=df_selection
+).fit()
+print(res_lasso_final.summary())
+```
+
+```{python}
+# multicollinearity check on that refit
+X_final_vif = sm.add_constant(df_selection[final_vars])
+pd.DataFrame(
+    {
+        "variable": X_final_vif.columns,
+        "VIF": [
+            variance_inflation_factor(X_final_vif.values, i)
+            for i in range(X_final_vif.shape[1])
+        ],
+    }
+).query("variable != 'const'").round(2)
+```
+
+**Interpretation – post-LASSO refit with our overrides:**
+
+**We override LASSO on two variables** and add them back:
+
+**Graduation:** this is the main predictor for the Techademic research question ("does a zone's graduation rate affect mobility, holding other factors fixed?"). The whole point of the analysis is to estimate its effect while controlling for the other variables, so it has to stay in the model even if its effect turns out to be small or zero. A near-zero effect is itself the finding.
+**urban_dummy:** the project requires at least one categorical predictor, and Urban is our only one. Keeping it also lets us show that the urban/rural gap disappears once the other variables are controlled for.
+Adding them back costs nothing in prediction (PMSE 0.0431 with or without them, adj. R² 0.785). We refit with plain OLS so the coefficients aren't shrunk and can be interpreted normally. LASSO's job was to choose the variables, and OLS gives the final estimates.
+
+What the refit shows:
+
+**Graduation:** coefficient −0.128 (p = 0.054). A 1-unit (1 SD) higher graduation z-score goes with about 12% lower mobility, holding everything else fixed, and the result is just short of significant at α = 0.05. Either way, there's no evidence that higher graduation rates by themselves raise mobility, which goes against the Techademic business assumption.
+**Urban:** p = 0.69. It adds nothing once the other variables are included.
+**Black**: p = 0.25 in the OLS refit even though LASSO kept it. Its information overlaps with Single_mothers (VIF 3.45), so it's a candidate to drop for simplicity. We flag this for the final model decision.
+All the other LASSO-selected predictors are strongly significant (p ≤ 0.002), with signs that match the LASSO results.
+**VIFs** are all below 4 (mean ≈ 2.1), so multicollinearity isn't a concern even with 11 predictors. With n = 572 we also easily clear the 10-observations-per-parameter rule (11 predictors → 110 rows needed).
+Durbin–Watson rose from 1.16 (DA2.3) to 1.30, so adding regional variables like Religious and Manufacturing absorbed some of the geographic clustering, but independence is still a limitation to note.
+
+##
+##
+**REVIEW OF SUMMARY & REFLECTION**
+
+Stepwise section and initial summary checked against the LASSO results. Here's what is confirmed and what is suggested for changing:
+
+**Confirmed:** The 1-SE pick from sequential replacement is correct. The best score is −0.0458 (SE 0.0064), so the cutoff is −0.0522. The 4-variable model (−0.0510) is the smallest one inside it, and the 3-variable model (−0.0541) is not.
+**Wording:** The summary says Graduation has "barely significant predictive power." CV-PMSE doesn't test significance, so I'd say "a very small predictive contribution" instead. The OLS refit above (p = 0.054) is where we can actually talk about significance.
+**Add the LASSO comparison:** Stepwise-4 is a subset of LASSO-9, so the methods agree on direction. But the stepwise-4 model predicts about 9% worse on repeated CV, so the reflection should say we gave up some parsimony to get better accuracy (or justify why simplicity is worth it).
+**Overrides need to be stated:** Neither 1-SE model keeps Urban, and the project requires at least one categorical predictor. Neither keeps Graduation either, and it's our main predictor. The reflection should say plainly that we're adding both back and why.
+**Recommended set to move forward with:** the LASSO 9 + Graduation + Urban (11 predictors). We should also discuss whether to drop Black (p = 0.25, overlaps with Single_mothers) for a 10-predictor final model.
+
+##
+
+##
+## **---   Initial Complete Analysis   ---**
+##
+
+**Reduced Model Check / Interactions Testing**
+
+Choose Model Predictors / Re-center Graduation / Re-fit (Best Subsets) Model + main predictor and categorical predictor.
+
+```{python}
+# Re-center graduation column
+df_selection["Graduation_centered"] = df_selection["Graduation"] + 5
+
+# update reduced variable list to use the centered version
+final_vars_reduced = [
+    "Single_mothers",
+    "Commute",
+    "Manufacturing",
+    "Religious",
+    "Graduation_centered",
+    "urban_dummy",
+]
+# run new/clean baseline
+res_reduced = smf.ols(
+    "log_mobility ~ " + " + ".join(final_vars_reduced), data=df_selection
+).fit()
+print(res_reduced.summary())
+```
+
+##
+##
+**VARIABLE INTERACTIONS TESTS**
+
+Explain reasoning for interaction testing choices, explaining results, and explain reasoning for keeping/not keeping terms
+
+Test Interaction of **Single_mothers * urban_dummy** (Categorical - Continuous). Are family structure strains an equal detriment to both urban and rural community zones?
+
+```{python}
+# First, EDA to see if there is any indication this interaction exists:
+p =(
+    ggplot(df_selection, aes(x = 'Single_mothers', y = 'log_mobility', color = 'factor(urban_dummy)'))
+    + geom_point(alpha = 0.05, size = 0.5)
+    + geom_smooth(method = 'lm')
+    + labs(x = "Single Parent Households (fraction)", y = "Log of Upward Mobility", color = "Urban vs Rural")
+    + theme_bw()
+    + theme(figure_size = (8, 8))
+);
+p
+```
+
+```{python}
+# Fit the model with the continuous-categorical interaction term
+res_inter_con_cat = smf.ols(
+"log_mobility ~ Single_mothers + Commute + Manufacturing + Religious + Graduation_centered + urban_dummy + Single_mothers:urban_dummy",
+data = df_selection
+).fit()
+print(res_inter_con_cat.summary())
+```
+
+```{python}
+# compare the model without interactions to the model with interactions
+# null hypothesis: simpler model (without interactions) is sufficient
+# Single-degree-of-freedom partial F-test
+anova_lm(res_reduced, res_inter_con_cat)
+```
+
+**Pvalue = 0.381**
+
+Cannot conclude that municipal decision-makers should redirect zoning, affordable childcare, local community center funding with child-care subsidies, urban community clinics, etc on the basis that there is a worse negative effect on upward mobility for urban single parents versus rural; the relationship appears geographically uniform.
+
+##
+##
+Test Interaction of **Graduation rate * Commute** (Continuous - Continuous). Is transit's infrastucture bottlenecking graduation rate's effect on upward mobility?
+
+```{python}
+# Create a plot to visualize if there is a graduation rate / commute interaction
+# split commute into 3 categories arbitrarily, just for plotting
+df_selection["Grp_Commute"] = pd.qcut(df_selection["Commute"], q = 3, labels = [
+        "Heavy Transit Burden (Few people w/<15min commute)",
+        "Moderate Transit Burden",
+        "Light Transit Burden (Many people w/<15mins commute)",
+    ])
+# plot it
+(
+    ggplot(df_selection, aes(x = 'Graduation_centered', y = 'log_mobility', color = 'Grp_Commute'))
+    + geom_point(alpha = 0.6, size = 1)
+    + geom_smooth(method = 'lm', se = False)
+    + labs(x = "Graduation Rate (Std Dev from Nat'l Avg, Centered at 5)", y = "Log of Upward Mobility", color="Transit Infrastructure Burden")
+    + scale_color_brewer(type='qual', palette='Set1')
+    + theme_bw()
+    + theme(figure_size = (10, 6))
+)
+```
+
+```{python}
+# Fit the model with the continuous-continuous interaction term
+res_inter_con_con = smf.ols("log_mobility ~ Single_mothers + Commute + Manufacturing + Religious + Graduation_centered + urban_dummy + Graduation_centered:Commute",
+data = df_selection).fit()
+print(res_inter_con_con.summary())
+```
+
+```{python}
+# mean-center both continuous predictors
+df_selection["Commute_centered"] = (
+    df_selection["Commute"] - df_selection["Commute"].mean()
+)
+df_selection["Grad_mean_centered"] = (
+    df_selection["Graduation_centered"]
+    - df_selection["Graduation_centered"].mean()
+)
+
+# fit the model using the fully centered versions
+res_inter_clean = smf.ols(
+    "log_mobility ~ Single_mothers + Manufacturing + Religious + urban_dummy + Commute_centered * Grad_mean_centered",
+    data=df_selection,
+).fit()
+
+print(res_inter_clean.summary())
+```
+
+```{python}
+# Single-degree-of-freedom partial F-test
+anova_lm(res_reduced, res_inter_clean)
+```
+
+**P-value 0.036**
+
+Noted visually by the differing slope lines, an association could be concluded here that in conjunction with building/improving schools and graduation rates, city councils in conjunction with school boards must target transit corridors with their funding ititiatives, connecting low-income school districts directly to accessible labor opportunity and job centers in order to prevent improved graduation rates being wasted on broken local transit-to-jobs infrastructure.
+
+##
+##
+**Expand to the Lasso selected model**
+
+predictor 'Black' dropped to reduce variable redundancy
+
+```{python}
+# core variables are mean-centered to prevent VIF warnings, reduce redundancy by excluding Black variable
+
+df_selection['Grad_mean_centered'] = df_selection['Graduation_centered'] - df_selection['Graduation_centered'].mean()
+df_selection['Commute_centered'] = df_selection['Commute'] - df_selection['Commute'].mean()
+# full formula including original predictors and the interaction
+full_interaction_formula = (
+    "log_mobility ~ "
+    "Grad_mean_centered * Commute_centered + "
+    "Single_mothers + Gini + Seg_racial + Social_capital + "
+    "Religious + Manufacturing + Foreign_born + urban_dummy"
+)
+
+# Fit and run ANOVA against the 11-variable baseline
+res_full_baseline = smf.ols("log_mobility ~ " + " + ".join(lasso_vars + ["Graduation_centered", "urban_dummy"]), data=df_selection).fit()
+res_full_interaction = smf.ols(full_interaction_formula, data=df_selection).fit()
+
+print(res_full_interaction.summary())
+print(sm.stats.anova_lm(res_full_baseline, res_full_interaction))
+```
+
+Grad/Commute Interaction interpretation update -
+
+**Pvalue 0.028**
+
+Graduation Slope: {beta grad_mean_centered + beta Grad_mean_centered:Commute_centered x Commute_centered} The conditional effect of graduation rates on a community's upward mobility (log scale) at an absolute average transit burden
+Commute Slope: {beta Commute_centered + beta Grad_mean_centered:Commute_centered x Grad_mean_centered} The conditional effect of the infrastructure of transit on a community's upward mobility (log scale) at an absolute average graduation rate
+For every 1-unit increase in the transit metric (percentage point increase in workers with a commute under 15 minutes), graduation rate slope on upward mobility increases on average by 1.17 log units, among commuting zones with the same values at all other predictors. So then, improving a city's transit infrastructure by 10 percentage points is associated with graduation rates increases potentially providing an additional 11.7% upward mobility return.
+
+```{python}
+b = res_full_interaction.params
+# evaluate at 10 and 20 percentage points above the average transit baseline
+for c in [10, 20]:
+  c_frac = c / 100
+  slope = b["Grad_mean_centered"] + b["Grad_mean_centered:Commute_centered"] * c_frac
+  print(f"At {c} percentage points above average transit: A 1 std dv increase in grad rate changes log_mobility by {slope:.4f}")
+```
+
+**+20 percentage points** above the sample average transit infrastructure improvement may begin having an association with a stronger slope on return on graduation rate (education), resulting in a premium on upward mobility.
+
+**Johnson-Neyman boundaries**
+
+We've commute effect at a couple percentage test values, but not indicating whether it is significantly different from 0 at the entire graduation_centered range. The Johnson-Neyman boundaries are the graduation rate range (all the values) where the Grad_mean_centered:Commute_centered predictor's conditional effect is distinguishable from zero.
+
+```{python}
+# based on the JN formula 𝜃comm(Grad) / 𝑆𝐸(𝜃comm(Grad)) = +/- 𝑡𝑐𝑟𝑖t
+# get the betas and covariances from the model
+
+# set up beta/cov equation factor variables
+b, V = res_full_interaction.params, res_full_interaction.cov_params()
+t_crit = stats.t.ppf(0.975, res_full_interaction.df_resid)
+
+# obtain var/covar values needed for the JN equation using factor variables
+b_comm, b_int = b["Commute_centered"], b["Grad_mean_centered:Commute_centered"]
+v_comm = V.loc["Commute_centered", "Commute_centered"]
+v_int = V.loc["Grad_mean_centered:Commute_centered", "Grad_mean_centered:Commute_centered"]
+cov = V.loc["Commute_centered", "Grad_mean_centered:Commute_centered"]
+
+# set the boundaries and solve the equation
+jn_bounds = np.sort(np.roots([
+b_int**2 - t_crit**2 * v_int,
+2 * (b_comm * b_int - t_crit**2 * cov),
+b_comm**2 - t_crit**2 * v_comm,
+]).real)
+print("Johnson-Neyman boundaries:", jn_bounds.round(2))
+
+print("Graduation Rate range:", round(df_selection["Grad_mean_centered"].min(), 2), "to",
+round(df_selection["Grad_mean_centered"].max(), 2))
+```
+
+```{python}
+# use the boundary values and plot it
+# setup the dataframe
+jn = pd.DataFrame(
+    {
+        "Grad_mean_centered": np.linspace(
+            df_selection["Grad_mean_centered"].min(),
+            df_selection["Grad_mean_centered"].max(),
+            300,
+        )
+    }
+)
+
+# calculate the effect and standard errors
+jn["effect"] = b_comm + b_int * jn["Grad_mean_centered"]
+jn["se"] = np.sqrt(
+    v_comm
+    + 2 * jn["Grad_mean_centered"] * cov
+    + jn["Grad_mean_centered"] ** 2 * v_int
+)
+# set the hi and lo plot boundaries based the t critical values
+jn["lo"] = jn["effect"] - t_crit * jn["se"]
+jn["hi"] = jn["effect"] + t_crit * jn["se"]
+
+# depict where significance (effect disntinguishable from 0) is and isn't
+# jn["Significant"] = np.where(
+#     np.abs(jn["effect"] / jn["se"]) > t_crit, "Yes (p > .05)", "No (Statistically significant)"
+# )
+jn["Significant"] = np.where(
+    np.abs(jn["effect"] / jn["se"]) > t_crit, 
+    "Yes (p < .05)", 
+    "No"
+)
+# set the plot's meaningful x-axis range
+visible_bounds = [
+    b
+    for b in jn_bounds
+    if b >= df_selection["Grad_mean_centered"].min()
+    and b <= df_selection["Grad_mean_centered"].max()
+]
+
+# render the chart
+(
+    ggplot(jn, aes(x="Grad_mean_centered"))
+    + geom_ribbon(aes(ymin="lo", ymax="hi"), alpha=0.2)
+    + geom_line(aes(y="effect", color="Significant"), size=1.2)
+    + geom_hline(yintercept=0, linetype="dashed")
+    + geom_vline(xintercept=visible_bounds, linetype="dotted", color="red")
+    + geom_text(
+        x=-0.14,
+        y=0.7,
+        label="Boundary: -0.12",
+        color="red",
+        angle=90,
+        size=8,
+    )
+    + geom_rug(
+        data=df_selection,
+        mapping=aes(x="Grad_mean_centered"),
+        sides="b",
+        alpha=0.2,
+    )
+    + labs(
+        x="Graduation Rate (Mean-Centered, 0 = Sample Average)",
+        y="Transit's Conditional Effect on Mobility",
+
+    )
+    + theme(
+        figure_size=(8, 4), 
+        legend_position="bottom"  
+    )
+    #+ theme_bw()
+    # + theme(figure_size=(8, 4), )
+)
+```
+
+
+
+**The blue part of the red-blue line is the actionable region**
+
+Between -3.31 and -0.12 on a Grad_mean_centered range, transit infrastructure change has an effect on log of mobility indistinguishable from zero.
+
+Because -0.12 falls directly inside our sample Grad_mean_centered data range (-0.35 to 0.53), the association of transit infrastructure improvement with economic mobility is statistically significant in commuting zones with slightly below-average and above graduation rates (from -0.12 to +0.53). The conditional effect's statistical insignificance range occurs once a community's graduation rate crosses below the JN boundary at -0.12
+
+##
+##
+**Update/Recheck** full model Pvalue - retest Interaction of **Single_mothers * urban_dummy** (Categorical - Continuous). Are family structure strains an equal detriment to both urban and rural community zones?
+
+```{python}
+# Fit the model with the continuous-categorical interaction term
+full_interaction2_formula = (
+    "log_mobility ~ "
+    "Grad_mean_centered + Commute_centered + "
+    "Gini + Seg_racial + Social_capital + "
+    "Religious + Manufacturing + Foreign_born + Single_mothers * urban_dummy"
+)
+res_full_interaction2 = smf.ols(full_interaction2_formula, data=df_selection).fit()
+print(res_full_interaction2.summary())
+```
+
+Single_mothers/urban_dummy Interaction update -
+
+**Pvalue 0.992**
+
+As correlated controls Seg_racial, Gini, and Social_capital as covariate differences in inequality and segregation are drawing in background variance, the single-mothers/urban signal weakens, so, on the aspect of both urban and rural zones here, the impact of family structure operates uniformly.
+
+##
+##
+**Test additional interactions**
+
+Test Interaction of **Seg_racial * urban_dummy** (Categorical - Continuous). Is there a geographical distinction in affected mobility regarding spatial segregation suppression?
+
+```{python}
+# First, EDA to see if there is any indication this interaction exists:
+seg =(
+    ggplot(df_selection, aes(x = 'Seg_racial', y = 'log_mobility', color = 'factor(urban_dummy)'))
+    + geom_point(alpha = 0.05, size = 0.5)
+    + geom_smooth(method = 'lm')
+    + labs(x = "Racial Segregation Index (Spatial Isolation)", y = "Log of Upward Mobility", color = "Urban vs Rural")
+    + theme_bw()
+    + theme(figure_size = (8, 8))
+);
+seg
+```
+
+```{python}
+# Fit the model with the continuous-categorical interaction term
+res_inter_con_cat2 = smf.ols(
+"log_mobility ~ Grad_mean_centered + Commute_centered + Seg_racial * urban_dummy + "
+    "Single_mothers + Gini + Social_capital + Religious + Manufacturing + Foreign_born",
+data = df_selection
+).fit()
+print(res_inter_con_cat2.summary())
+```
+
+**Reset the baseline model**
+
+```{python}
+# clean, centered baseline model
+centered_baseline_formula = (
+    "log_mobility ~ Grad_mean_centered + Commute_centered + "
+    "Single_mothers + Gini + Seg_racial + Social_capital + "
+    "Religious + Manufacturing + Foreign_born + urban_dummy"
+)
+res_centered_baseline = smf.ols(
+    centered_baseline_formula, data=df_selection
+).fit()
+
+# ANOVA tests against this new baseline object
+
+print(sm.stats.anova_lm(res_centered_baseline, res_full_interaction))
+
+# segregation test model:
+print(sm.stats.anova_lm(res_centered_baseline, res_inter_con_cat2))
+```
+
+**Pvalue = .154**
+
+As the slope lines remain statistically parallel, we cannot conclude that city councils should disproportionately favor urban zones over rural for inclusionary zoning, affordable housing placement, desegregation initiatives, etc on the basis that there is a harsher barrier within urban zones than rural regarding severe racial segregation and upward mobility outcomes, the barrier is likely one that operates unifomly.
+
+##
+##
+Test Interaction of **Gini * Social_capital** (Continuous - Continuous). Are severe systemic income gaps stymying civic engagement?
+
+```{python}
+# Create 3 clean, intuitive inequality tiers
+df_selection["Inequality_tier"] = pd.qcut(
+    df_selection["Gini"],
+    q=3,
+    labels=[
+        "Low Income Inequality (Equal)",
+        "Moderate Income Inequality",
+        "High Income Inequality (Unequal)",
+    ],
+)
+# plot it
+(
+    ggplot(df_selection, aes(x = 'Social_capital', y = 'log_mobility', color = 'Inequality_tier'))
+    + geom_point(alpha = 0.6, size = 1)
+    + geom_smooth(method = 'lm', se = False)
+    + labs(x = "Community Trust & Civic Engagement Index", y = "Log of Upward Mobility", color="Local Income Inequality Tier")
+    + scale_color_brewer(type='qual', palette='Set1')
+    + theme_bw()
+    + theme(figure_size = (10, 6))
+)
+```
+
+```{python}
+# # Fit the model with the continuous-continuous interaction term
+res_inter_con_con2 = smf.ols("log_mobility ~ Grad_mean_centered + Commute_centered + Seg_racial + urban_dummy + "
+    "Single_mothers + Gini * Social_capital + Religious + Manufacturing + Foreign_born",
+data = df_selection).fit()
+print(res_inter_con_con2.summary())
+```
+
+```{python}
+# Run the F-test against new centered baseline
+# Single-degree-of-freedom partial F-test
+print(sm.stats.anova_lm(res_centered_baseline, res_inter_con_con2))
+```
+
+**Pvalue 0.922**
+
+As the slope lines remain statistically parallel, though civic infrastructure improvements and community benefits may be sound investments, municipal decision-makers cannot conclude that investing more heavily in community centers, neighborhood associations, localized civic infrastructure, etc in association with upward mobility is an investment association that is conditionally dependent upon local income disparities.
+
+##
+##
+**Interaction Terms testing results**
+
+**Sensible interactions tests** were chosen based on a bridging between actionable policy for municipal members and a focus on the four main structural domains having most notable effect on economic mobility - family structure (localized community support networks regarding urban density vs rural isolation); labor & inequality in conjunction with urban density vs rural diffusion; social capital / civic-religious engagement (community development as a function of income inequality); and the school to work pipeline as a function of transit quality. 
+
+Keep - Graduation (centered) * Commute (centered)
+
+Drop - Single mothers/Urban dummy, Seg racial/Urban dummy, Gini/ Social capital
+```{python}
+# summary table with dynamic p-values
+interact_res = pd.DataFrame({
+    "Interaction Term": [
+        "Graduation_centered * Commute_centered",
+        "Single_mothers * Urban_dummy",
+        "Seg_racial * Urban_dummy",
+        "Gini * Social_capital"
+    ],
+    "ANOVA p-value": [
+        round(res_full_interaction.pvalues["Grad_mean_centered:Commute_centered"], 3),
+        round(res_full_interaction2.pvalues["Single_mothers:urban_dummy"], 3),
+        round(res_inter_con_cat2.pvalues["Seg_racial:urban_dummy"], 3),
+        round(res_inter_con_con2.pvalues["Gini:Social_capital"], 3)
+    ],
+    "Status": ["Keep", "Drop", "Drop", "Drop"]
+})
+
+print(interact_res.to_string(index=False))
+```
+
+##
+##
+**CHECK MODEL ASSUMPTIONS**
+Diagnostics Assumptions appear reasonably met, with exception notes at No Influential Points check: DFBETAS/DFFITS
+
+**Re-output current Model**
+
+```{python}
+print(res_full_interaction.summary())
+# save the model's residuals and fittedvalues to the dataframe
+df_selection["residuals"] = res_full_interaction.resid
+df_selection["fittedvalues"] = res_full_interaction.fittedvalues
+```
+
+**Mathematical fitted model**
+
+$\widehat{\log{\text{mobility}}}_i = −1.2708 -0.0166\times \text{Grad_mean_centered}_i +0.4214\times \text{Commute_centered}_i +1.1707\times \text{Grad_mean_centered:Commute_centered}_i −4.4273\times \text{Single_mothers}_i −0.6817\times \text{Gini}_i −0.5023\times \text{Seg_racial}_i +0.0500\times \text{Social_capital}_i +0.4835\times \text{Religious}_i −1.5918\times \text{Manufacturing}_i +1.1564\times \text{Foreign-born}_i -0.0069\times \text{urban_dummy}_i$
+
+where urban = 1 if an Urban Core, and 0 if Rural.
+
+##
+##
+**Diagnostic check #1:** X vs Y is linear or non-linear; check if linearity asuumption is met or violated
+
+Scatterplot matrix, residuals vs fitted, residuals vs predictor, or **partial regression plots**
+
+```{python}
+# partial regression plots
+# layout square boxes
+fig = plt.figure(figsize=(8, 14))
+
+# continuous plots into a square grid
+sm.graphics.plot_partregress_grid(
+    res_full_interaction,
+    exog_idx=['Grad_mean_centered', 'Commute_centered', 'Single_mothers', 'Gini', 'Seg_racial', 'Social_capital', 'Religious',  'Manufacturing', 'Foreign_born', 'urban_dummy'],
+    grid=(5, 2),
+    fig=fig
+)
+
+# tight layout framing
+fig.tight_layout()
+plt.show()
+```
+
+**Diagnostic check #3**: The residuals are Normal; Use a graph or numerical test(s) to determine whether the residuals are or are not normal
+
+Box plot, histogram, **Q-Q plot**, or Shapiro-Wilk
+
+```{python}
+# Diagnostic 3
+# Q-Q Plot (Normal Probability Plot)
+sm.qqplot(res_full_interaction.resid,
+          line = '45',
+          fit = True)
+plt.title("Normal Q-Q")
+plt.show()
+```
+
+**Diagnostic check #4** - The residuals have equal/constant variance across all values of X; check the appearance of the data spread for non-constant variance
+
+**Residuals vs fitted values plot**
+
+```{python}
+# plot the residuals vs fittedvalues
+(
+  ggplot(df_selection, aes(x = 'fittedvalues', y = 'residuals'))
+  + geom_point(size = .5)
+  + geom_smooth(method = 'lowess', color = 'red', se = False, size = .5)
+  + geom_hline(yintercept = 0, linetype = 'dashed')
+  + labs(title = "Residuals vs. Fitted", x = "Fitted Values", y = "Residuals")
+  + theme_bw()
+  + theme(figure_size = (4, 4))
+)
+```
+
+**Diagnostic check #5** - No Influential points; check whether or not there are outliers that can hinder model stability or 'predictive ability'.
+
+**DFFITS, DFBETAS for both Urban and Rural**
+
+```{python}
+# setup
+df_selection['obs_number'] = df_selection.index
+# 'res_full_interaction.model.exog_names' to see index number position of interaction
+interaction_idx = res_full_interaction.model.exog_names.index(
+    "Grad_mean_centered:Commute_centered"
+)
+
+# unique column name (Absolute value is applied here)
+df_selection["dfbetas_interaction"] = np.abs(
+    res_full_interaction.get_influence().dfbetas[:, interaction_idx]
+)
+
+# common cutoff is 2 / sqrt(n)
+p = len(res_full_interaction.params)
+y_cutoff_dfbetas_inter = 2 / np.sqrt(len(df_selection))
+
+# filter using the new column name with identical lowercase casing
+outliers_dfbetas_inter = df_selection[
+    df_selection["dfbetas_interaction"] > y_cutoff_dfbetas_inter
+]
+# plot it
+(
+    ggplot(df_selection, aes(x="obs_number", y="dfbetas_interaction"))
+    + geom_point(size=0.75)
+    + geom_hline(
+        yintercept=y_cutoff_dfbetas_inter, color="red", linetype="dashed"
+    )
+    + geom_text(
+        aes(label="obs_number"),
+        data=outliers_dfbetas_inter,
+        size=6,
+        nudge_y=0.02,
+    )
+    + labs(x="Observation Number", y="DFBETAS (Absolute Value)")
+    + theme_bw()
+    + theme(figure_size=(4, 4))
+)
+```
+
+```{python}
+# Look into potential outliers as influential point(s)
+df_selection.loc[405]
+```
+
+Observation 405 appears to be heavily stretching the Grad_mean_centered:Commute_centered slope.
+
+```{python}
+# DFFITS
+# setup
+df_selection['obs_number'] = df_selection.index
+
+# Retrieve the DFFITS values
+df_selection['dffits'] = res_full_interaction.get_influence().dffits[0]
+df_selection['abs_dffits'] = np.abs(df_selection['dffits'])
+
+# common cutoff is 2 * sqrt(p / n)
+p = len(res_full_interaction.params)
+y_cutoff_dffits_inter = 2 * np.sqrt(p / len(df_selection))
+
+# filter using the absolute dffits values
+outliers_dffits_inter = df_selection[
+    df_selection["abs_dffits"] > y_cutoff_dffits_inter
+]
+# plot it
+(
+    ggplot(df_selection, aes(x="obs_number", y="abs_dffits"))
+    + geom_point(size=0.75)
+    + geom_hline(
+        yintercept=y_cutoff_dffits_inter, color="red", linetype="dashed"
+    )
+    + geom_text(
+        aes(label="obs_number"),
+        data=outliers_dffits_inter,
+        size=6,
+        nudge_y=0.02,
+    )
+    + labs(x="Observation Number", y="DFFITS (Absolute Value)")
+    + theme_bw()
+    + theme(figure_size=(4, 4))
+)
+```
+
+```{python}
+# Look into potential outliers as influential point(s)
+df_selection.loc[493]
+```
+
+log_mobility = -3.047 at Observation 493 is very low, indicated additionally by significant values at Seg_racial = 0.515 and Test_scores = -7.629, despite fast commutes (Commute_centered = +0.244) and good community networking (Social_capital = +0.596) and thus may be an outlying model disruptor here with a high absolute DFFITS score of 1.155 and large residual error at -0.864824. Excellent transit infrastructure alone cannot affect improved economic mobility outcomes when segregation is severe.
+
+##
+##
+**Diagnostic check #6:** No Multicollinearity: verify no perfect collinearity, aim for model parsimony
+
+scatterplot matrix, correlation matrix, or **VIF**
+
+```{python}
+# check for severe multicollinearity using Variance Inflation Factors
+# largest VIF > 10 or a mean VIF much greater than 1 is potential issue
+from statsmodels.stats.outliers_influence import variance_inflation_factor
+
+# interaction column inside the matrix
+df_selection["Interaction_Term"] = (
+    df_selection["Grad_mean_centered"] * df_selection["Commute_centered"]
+)
+
+# from df_selection (including the interaction)
+vif_features = [
+    "Grad_mean_centered",
+    "Commute_centered",
+    "Interaction_Term",
+    "Single_mothers",
+    "Gini",
+    "Seg_racial",
+    "Social_capital",
+    "Religious",
+    "Manufacturing",
+    "Foreign_born",
+    "urban_dummy",
+]
+
+X_vif = sm.add_constant(df_selection[vif_features])
+
+# VIFs dataframe
+vifs = pd.DataFrame(
+    {
+        "variable": X_vif.columns,
+        "VIF": [
+            variance_inflation_factor(X_vif.values, i)
+            for i in range(X_vif.shape[1])
+        ],
+    }
+)
+# tabled vif results values
+predictor_vifs = vifs[vifs["variable"] != "const"]
+
+# print rounded predictor VIF table
+print(predictor_vifs.round(2))
+
+# print true mean VIF across predictors only
+print("Mean VIF:", predictor_vifs["VIF"].mean().round(2))
+# print(vifs[vifs["variable"] != "const"])
+# print(vifs.mean().round(2))
+```
+
+##
+##
+**MODEL ASSESSMENT**
+Once have fit the regression model, assess how well it explains and predicts the data. Include and interpret the following metrics:
+
+R²,
+p-value from the overall model F-test,
+RMSE, and
+MAE
+
+```{python}
+# from sklearn.metrics import mean_absolute_error, mean_squared_error
+# extract R-squared, Adjusted R-squared, and F-statistic p-value
+r2 = res_full_interaction.rsquared
+adj_r2 = res_full_interaction.rsquared_adj
+f_pvalue = res_full_interaction.f_pvalue
+
+# calculate RMSE and MAE
+residuals = res_full_interaction.resid
+rmse = np.sqrt(np.mean(residuals**2))
+mae = np.mean(np.abs(residuals))
+# rmse = np.sqrt(mean_squared_error(df_selection['log_mobility'], res_full_interaction.fittedvalues))
+# mae = mean_absolute_error(df_selection['log_mobility'], res_full_interaction.fittedvalues)
+
+# summary table dataframe
+metrics_df = pd.DataFrame(
+    {
+        "Metric": [
+            "R-squared",
+            "Adjusted R-squared",
+            "Global F-Test p-value",
+            "RMSE",
+            "MAE",
+        ],
+        "Value": [round(r2, 4), round(adj_r2, 4), round(f_pvalue, 4), round(rmse, 4), round(mae, 4)],
+    }
+)
+# summary table
+print(metrics_df.to_string(index=False))
+```
+
+**Interpretations**
+
+```{python}
+# df_selection.describe().T.round(3)
+```
+
+**R-squared** = About 79% of the variation in log_mobility is explained by the variables in the model
+
+**AdjR-squared** = 78.6% of the variation in log_mobility is explained, after accounting for the number of variables in the model
+
+**F test P-value** .07e-181 = extremely small value here indicates that the model is highly significant; there is significant explanatory power here versus predicting the sample average blindly where all slopes are equal to zero.
+
+As **RMSE** (0.203) is squaring errors before averaging (compared to **MAE** (0.156) linearly treating errors equally), the 30% increase may be evidence that there is outlier existence (such as Observation 405 noted earlier in the DFBETAS plot) and the average variance metrics of the model are being penalized. Compared with original log_mobility standard deviation (0.438), the current interaction model with interaction term is effective at slicing baseline uncertainty of the data by over 50%. Municipal predictions then are off by an average of 15.6%; using the MAE of 0.156, true community zone economic mobility is being mis-predicted by approximately 15.6%, holding all else constant, with (based on the RSME) a maximum average penalty of 20.3%. With a log_mobility range of about -3.8 (Low mobility) to about-1.08 (High mobility) a miss of 0.156 is quite small and the model can be considered accurate and stable for municipal planning.
+
+**Additional spatial autocorrelation note:** Durbin-Watson score 1.287 is a standard symptom of economic resemblance across neighboring commuting zones (reflected in the residuals) but the significant interaction p = 0.028 at Grad_mean_centered:Commute_centered may be worth consideration.
+
+##
+##
+**MODEL INFERENCE**
+
+**In this section** we use our final model to test which relationships are actually distinguishable from zero, using α = 0.05. Since the response is log(Mobility), we convert each coefficient into a percent change in mobility with 100 x (e^(β x change) - 1). A 1-unit change doesn't mean much for most of our predictors (Graduation's standard deviation is only 0.135), so the table uses a realistic step size, shown in the per column.
+
+```{python}
+from IPython.display import HTML, display
+
+
+# t-tests and 95% confidence intervals for every coefficient in the final model
+# 'pct_change' converts the log-scale coefficient into a % change in mobility for the
+# change listed in 'per' (a 1-unit change is not meaningful for most of these predictors)
+per_unit = {
+    "Grad_mean_centered": 0.10, "Commute_centered": 0.10,
+    "Grad_mean_centered:Commute_centered": 0.01,  # 0.10 grad x 0.10 commute
+    "Single_mothers": 0.05, "Gini": 0.05, "Seg_racial": 0.05, "Social_capital": 1.0,
+    "Religious": 0.10, "Manufacturing": 0.05, "Foreign_born": 0.05, "urban_dummy": 1.0,
+}
+ci95 = res_full_interaction.conf_int(alpha=0.05)
+inference_table = pd.DataFrame({
+    "coef": res_full_interaction.params,
+    "std err": res_full_interaction.bse,
+    "t": res_full_interaction.tvalues,
+    "p value": res_full_interaction.pvalues,
+    "ci low": ci95[0],
+    "ci high": ci95[1],
+}).drop(index="Intercept")
+inference_table["per"] = inference_table.index.map(per_unit)
+for col, src in [("%change", "coef"), ("%ci low", "ci low"), ("%ci high", "ci high")]:
+    inference_table[col] = 100 * (np.exp(inference_table[src] * inference_table["per"]) - 1)
+clean_labels = {
+    "Grad_mean_centered:Commute_centered": "Grad × Commute",
+    "Grad_mean_centered": "Grad Rate",
+    "Commute_centered": "Commute Time",
+    "Single_mothers": "Single Parents",
+    "Social_capital": "Social Capital",
+    "Manufacturing": "Manufacturing",
+    "Foreign_born": "Foreign Born",
+    "Seg_racial": "Seg Racial",
+    "urban_dummy": "Urban/Rural"
+}
+
+# Force a clean, native web-grid render that unfolds all 10 columns
+display(HTML(inference_table.rename(index=clean_labels).round(4).to_html()))
+
+# inference_table.round(4)
+
+```
+
+**Interpretation:** For each coefficient we tested H0: β = 0 against Ha: β ≠ 0, holding the other predictors fixed.
+
+**Graduation:** β = -0.166, p = 0.012, 95% CI (-0.296, -0.036). At an average commute level, a 0.10 increase in graduation goes with about 1.6% lower mobility. The whole interval is below zero, so a positive effect isn't supported. It's also tiny, taking a zone from 0.090 to about 0.0885.
+**Commute:** β = 0.421, p < 0.001. At an average graduation rate, 10 more percentage points of short commutes goes with about 4.3% higher mobility (CI 1.8% to 6.9%).
+**Graduation x Commute:** β = 1.171, p = 0.028, CI (0.128, 2.213). The graduation slope depends on commute, but the lower end of the CI is close to zero, so we check it again below.
+**Urban:** p = 0.755. The rural advantage we saw in our EDA disappears once everything else is controlled for.
+**Controls:** All seven are significant (p ≤ 0.0002). Following Professor Barrett's advice, we treat them as covariates. The biggest is Single_mothers, where 5 more points goes with about 20% lower mobility, which is more than ten times the size of the graduation effect.
+
+
+**Joint F-test: does graduation matter at all?**
+
+Since graduation shows up in both its main effect and the interaction, one t-test can't answer this on its own. The partial F-test checks both at once (H0: both coefficients equal 0).
+
+```{python}
+# partial F-tests for the two variables involved in the interaction
+grad_F = res_full_interaction.f_test(
+    "Grad_mean_centered = 0, Grad_mean_centered:Commute_centered = 0")
+commute_F = res_full_interaction.f_test(
+    "Commute_centered = 0, Grad_mean_centered:Commute_centered = 0")
+
+pd.DataFrame({
+    "Test": ["Graduation (main + interaction) = 0", "Commute (main + interaction) = 0"],
+    "F": [float(np.squeeze(grad_F.fvalue)), float(np.squeeze(commute_F.fvalue))],
+    "df": [f"{int(grad_F.df_num)}, {int(grad_F.df_denom)}", f"{int(commute_F.df_num)}, {int(commute_F.df_denom)}"],
+    "p_value": [float(grad_F.pvalue), float(commute_F.pvalue)],
+}).round(4)
+```
+
+**Interpretation:** Graduation is jointly significant (F = 4.72, p = 0.009), so it does carry some information about mobility after controls. However, the t-tests show that information is a small negative relationship, not the positive one Techademic expects. Commute is clearly significant as well (F = 7.88, p < 0.001).
+
+**Conditional effects**
+
+Because of the interaction, the graduation slope changes depending on commute and vice versa. We estimated each slope at the 10th, 25th, 50th, 75th, and 90th percentiles of the other variable to see where each effect is actually significant.
+
+```{python}
+def conditional_effect(focal, moderator_raw, step):
+    # slope of `focal` evaluated at percentiles of the moderator, reported as the %
+    # change in mobility for a `step`-sized increase in the focal variable
+    inter = "Grad_mean_centered:Commute_centered"
+    rows = []
+    for q in [0.10, 0.25, 0.50, 0.75, 0.90]:
+        m_raw = df_selection[moderator_raw].quantile(q)
+        m_c = m_raw - df_selection[moderator_raw].mean()  # centered value used in the model
+        tt = res_full_interaction.t_test(f"{focal} + {m_c} * {inter} = 0")
+        est = float(np.squeeze(tt.effect))
+        lo, hi = np.squeeze(tt.conf_int())
+        rows.append({
+            f"{moderator_raw} percentile": f"{int(q*100)}th",
+            f"{moderator_raw} value": round(m_raw, 3),
+            "pct_change": 100 * (np.exp(est * step) - 1),
+            "ci_low": 100 * (np.exp(lo * step) - 1),
+            "ci_high": 100 * (np.exp(hi * step) - 1),
+            "p_value": float(np.squeeze(tt.pvalue)),
+        })
+    return pd.DataFrame(rows).round(3)
+
+print("Effect of a +0.10 increase in graduation rate, at different commute levels")
+print(conditional_effect("Grad_mean_centered", "Commute", 0.10))
+print("\nEffect of a +10 percentage point increase in short commutes, at different graduation levels")
+print(conditional_effect("Commute_centered", "Graduation", 0.10))
+```
+
+**Interpretation:**
+
+**Graduation:** In zones with longer commutes (10th to 50th percentile), a 0.10 increase in graduation goes with about 1.8% to 3.3% lower mobility, and these are significant. In short-commute zones, the effect shrinks to roughly zero and isn't significant. At no point is graduation significantly positive.
+**Commute:** More short commutes goes with higher mobility at every graduation level, growing from about 2.4% (not significant) at the 10th percentile to about 6.4% at the 90th. This lines up with the Johnson-Neyman result, where the commute effect is significant once centered graduation is above about -0.12, which covers most zones.
+
+
+**Robustness check**
+
+Our diagnostics showed the errors aren't fully independent and the variance isn't perfectly constant, so we reran the inference using HC3 robust standard errors, standard errors clustered by state, and a refit without the two influential zones (405 and 493).
+
+```{python}
+# from IPython.display import HTML, display
+key_terms = ["Grad_mean_centered", "Commute_centered", "Grad_mean_centered:Commute_centered", "urban_dummy"]
+
+state_groups = mobility.loc[df_selection.index, "State"].astype("category").cat.codes
+res_hc3 = smf.ols(full_interaction_formula, data=df_selection).fit(cov_type="HC3")
+res_cluster = smf.ols(full_interaction_formula, data=df_selection).fit(
+    cov_type="cluster", cov_kwds={"groups": state_groups})
+res_no_infl = smf.ols(full_interaction_formula, data=df_selection.drop(index=[405, 493])).fit()
+
+robust_table = pd.DataFrame({
+    "coef (OLS)": res_full_interaction.params[key_terms],
+    "p OLS": res_full_interaction.pvalues[key_terms],
+    "p HC3": res_hc3.pvalues[key_terms],
+    "p cluster (State)": res_cluster.pvalues[key_terms],
+    "coef w/o 405 & 493": res_no_infl.params[key_terms],
+    "p w/o 405 & 493": res_no_infl.pvalues[key_terms],
+})
+print(f"Number of state clusters: {state_groups.nunique()}")
+clean_labels2 = {
+    "Grad_mean_centered:Commute_centered": "Grad × Commute",
+    "Grad_mean_centered": "Grad Rate",
+    "Commute_centered": "Commute Time",
+    "urban_dummy": "Urban/Rural"
+}
+
+# Force a clean, native web-grid render that unfolds all 10 columns
+display(HTML(robust_table.rename(index=clean_labels2).round(4).to_html()))
+# robust_table.round(4)
+```
+
+**Interpretation:**
+
+**Graduation** stays significant in every version, although the clustered p-value (0.049) is right on the edge.
+**Commute** stays significant in every version.
+**The interaction is the weak spot.** It goes from p = 0.028 to 0.060 with HC3 and 0.103 when clustered by state. Dropping 405 and 493 actually makes it slightly stronger, so those zones aren't the issue; it's that zones in the same state tend to move together. We keep the interaction since it was a planned test, but we treat it as suggestive rather than a firm result.
+Urban isn't significant under any method.
+
+
+**Confidence and prediction intervals**
+
+To make the model more concrete, we predicted mobility for a typical urban zone (all controls at their medians) with a low graduation rate (25th percentile) and a high one (75th percentile).
+
+```{python}
+controls = ["Single_mothers", "Gini", "Seg_racial", "Social_capital",
+            "Religious", "Manufacturing", "Foreign_born"]
+typical = df_selection[controls].median()
+
+scenarios = []
+for label, gq in [("Low graduation (25th pct)", 0.25), ("High graduation (75th pct)", 0.75)]:
+    row = typical.to_dict()
+    row["Grad_mean_centered"] = df_selection["Graduation"].quantile(gq) - df_selection["Graduation"].mean()
+    row["Commute_centered"] = df_selection["Commute"].median() - df_selection["Commute"].mean()
+    row["urban_dummy"] = 1
+    row["Scenario"] = label
+    scenarios.append(row)
+scenarios = pd.DataFrame(scenarios)
+
+pred = res_full_interaction.get_prediction(scenarios).summary_frame(alpha=0.05)
+pred_table = np.exp(pred[["mean", "mean_ci_lower", "mean_ci_upper", "obs_ci_lower", "obs_ci_upper"]])
+pred_table.columns = ["predicted mobility", "95% CI low", "95% CI high", "95% PI low", "95% PI high"]
+pred_table.index = scenarios["Scenario"]
+pred_table.round(4)
+```
+
+**Interpretation:** The low-graduation zone has a predicted mobility of 8.5% (CI 8.2% to 8.7%), and the high-graduation zone has 8.2% (CI 8.0% to 8.4%), so higher graduation actually goes with a slightly lower prediction. The prediction intervals are much wider, around 5.5% to 12.6%, because they cover a single new zone instead of the average. In other words, the model is good at comparing types of communities, but any one specific city could easily land 3 to 4 points away from its prediction.
+
+##
+##
+**Inference summary**
+
+Graduation has a small, significant negative relationship with mobility where commutes are average or long, and no significant relationship where they're short.
+Commute has a significant positive relationship that's strongest where graduation is higher.
+The interaction doesn't hold up under state clustering, so it's suggestive only.
+Urban vs. rural doesn't matter once everything else is controlled for.
+Family structure and the local economy are the biggest and most certain effects in the model.
+
+##
+##
+## **---   Conclusions   ---**
+
+##
+##
+**SUMMARY**
+We started this project to test the main assumption behind Techademic's business model: that raising a community's high school graduation rate helps low-income kids move up the income ladder. Using data on 572 U.S. commuting zones, we looked at whether graduation rate is related to the chance a child from the bottom 20% reaches the top 20% by age 30, while controlling for economic, family, and social factors.
+
+##
+##
+**What we learned:**
+
+Our model fits the data well, explaining about 79% of the variation in log mobility.
+Graduation rate is not a positive driver of mobility once everything else is accounted for. Its effect is small and slightly negative, and where commutes are short, it isn't significant at all. Honestly, this was not what we expected going in, and it doesn't support Techademic's assumption.
+Transit access does matter. More short commutes goes with about 4% higher mobility, and possibly more in places with higher graduation rates, which suggests graduates may need to actually be able to reach jobs. However, this interaction didn't hold up in our robustness checks, so it's more of a lead than a proven result.
+Family structure and the local economy matter the most. The share of single-mother households has by far the largest effect, and urban vs. rural stops mattering once these are controlled for.
+
+
+**For Techademic** and the cities it works with, this means graduation programs on their own probably won't move the needle much. Pairing education with job access and family support lines up much better with what the data show.
+
+##
+##
+**Limitations:**
+
+**This is observational data**, so we can only talk about associations, not cause and effect.
+**Zones in the same state** aren't fully independent, which likely makes some of the regular p-values look better than they really are.
+**We dropped 169 of the 741 zones**, mostly because of missing graduation data, so our results might not apply to those areas.
+**Graduation is a standardized score** rather than a raw percentage, which makes it harder to explain and may be part of why its sign came out negative.
+
+##
+##
+**Kai Monson**
+
+All data cleaning and EDA; brought the data into Colab and provided the notebook coding for our initial exploratory analysis.
+
+Interpreted the diagnostics for all seven assumptions, decided whether we needed a transformation, and wrote the summary.
+
+Ran the LASSO variable selection: cross-validated λ, the 1-SE model, coefficient paths, a stability check across 50 CV splits, a head-to-head PMSE comparison with the stepwise results, and the post-LASSO OLS refit. Also reviewed initial variable selection phase summary and reflection.
+
+Model inference and the conclusion. Wrote the assumption assessments for the final model, ran the t-tests, confidence intervals, F-tests, conditional effects, robustness checks, and confidence and prediction intervals, and wrote the final conclusion.
+
+##
+##
+**Will Dapper**
+
+Provided interpretations for all of the cleaning/EDA phase and supplied the dataset.
+
+Initial model fitting and generating initial diagnostics coding.
+
+Best subsets / stepwise variable selection. Built the variable selection dataset (logged Mobility, Population, and Income), checked VIFs across all 14 candidates, ran sequential floating replacement with 5-fold CV and the 1-SE rule, and wrote the summary and reflection.
+
+Tested the reduced and full models and the interaction terms, rechecked the diagnostics on the final model. Computed and interpreted model assessment metrics.
+
+
